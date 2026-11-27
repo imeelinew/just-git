@@ -81,6 +81,12 @@ func TestCommitAndPush(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(dir, "nested"), 0700); err != nil {
 				t.Fatal(err)
 			}
+			language := "English"
+			subject := "Update tracked content and replace obsolete files"
+			if action == "push" {
+				language = "简体中文"
+				subject = "更新跟踪内容并替换过时文件"
+			}
 			calls := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
@@ -97,6 +103,9 @@ func TestCommitAndPush(t *testing.T) {
 				if body.Model != "test-model" || len(body.Messages) != 2 {
 					t.Errorf("Unexpected payload: %+v", body)
 				} else {
+					if !strings.Contains(body.Messages[0]["content"], fmt.Sprintf("subject line in %q", language)) {
+						t.Errorf("System prompt does not request %s", language)
+					}
 					diff := body.Messages[1]["content"]
 					for _, name := range []string{"tracked.txt", "new.txt", "deleted.txt", "+after", "-before"} {
 						if !strings.Contains(diff, name) {
@@ -107,10 +116,17 @@ func TestCommitAndPush(t *testing.T) {
 						t.Error("Included ignored file")
 					}
 				}
-				w.Write([]byte(`{"choices":[{"message":{"content":"Update tracked content and replace obsolete files"}}]}`))
+				fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, subject)
 			}))
 			defer server.Close()
 			configureTest(t, server.URL+"/v1/")
+			if action == "push" {
+				configDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "just-git")
+				if err := os.Mkdir(configDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeTest(t, filepath.Join(configDir, "config.json"), `{"commit_language":"简体中文"}`)
+			}
 			var out, stderr bytes.Buffer
 			if err := run(context.Background(), filepath.Join(dir, "nested"), []string{action}, &out, &stderr); err != nil {
 				t.Fatalf("run: %v\n%s", err, &stderr)
@@ -118,7 +134,7 @@ func TestCommitAndPush(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("API calls: %d", calls)
 			}
-			if got := gitTest(t, dir, "log", "-1", "--format=%s"); got != "Update tracked content and replace obsolete files" {
+			if got := gitTest(t, dir, "log", "-1", "--format=%s"); got != subject {
 				t.Fatal(got)
 			}
 			if got := gitTest(t, dir, "status", "--porcelain"); got != "" {
@@ -333,11 +349,15 @@ func TestProviderFallback(t *testing.T) {
 				if _, ok := body["reasoning_effort"]; ok {
 					t.Error("Leaked primary reasoning effort")
 				}
+				if !strings.Contains(string(body["messages"]), "简体中文") {
+					t.Error("Fallback prompt does not request the configured language")
+				}
 				io.WriteString(w, `{"choices":[{"message":{"content":"Use fallback provider"}}]}`)
 			}))
 			defer fallback.Close()
 			c := config{
 				providerConfig: providerConfig{BaseURL: primary.URL, Model: "primary", Thinking: "enabled", ReasoningEffort: "high"},
+				CommitLanguage: "简体中文",
 				Fallback:       &providerConfig{BaseURL: fallback.URL + "/v1", APIKey: "backup-key", Model: "backup-model", Thinking: "disabled"},
 			}
 			for i := 0; i < 2; i++ {

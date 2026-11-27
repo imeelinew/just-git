@@ -14,11 +14,14 @@ Create `~/.config/just-git/config.json` (or `$XDG_CONFIG_HOME/just-git/config.js
 {
   "base_url": "https://api.openai.com/v1",
   "api_key": "your-key",
-  "model": "your-model"
+  "model": "your-model",
+  "commit_language": "简体中文"
 }
 ```
 
 `JG_BASE_URL`, `JG_API_KEY`, and `JG_MODEL` override the file. The base URL must include the API version path when required. The key is optional for local servers.
+
+Set the top-level `commit_language` to a language name such as `简体中文`, `繁體中文`, or `English`. The primary and fallback providers use the same language. Omit the setting or leave it blank to use English.
 
 For DeepSeek or APIs supporting its thinking parameter, add `"thinking": "enabled"` or `"thinking": "disabled"` to the config. Omit it to use the provider's default. It is sent as `{"thinking":{"type":"enabled"}}` or `{"thinking":{"type":"disabled"}}`.
 
@@ -54,16 +57,29 @@ to use only the primary provider.
 ## Use
 
 ```sh
+jg
+```
+
+Open the live Git panel from any directory inside a repository. The panel
+checks the working tree about every 300 ms and uses Git's status colors.
+Click **Commit** (`c`) to stage and
+commit all changes, or **Push** (`p`) to commit any changes and push to the
+existing upstream. With a clean working tree, **Push** sends existing commits.
+Scroll with the mouse wheel or arrow keys. Press `q` to quit.
+
+For one-shot commands:
+
+```sh
 jg commit
 jg push
 ```
 
 Both commands stage and commit all changes across the repository, including new files and deletions. `push` then runs `git push` using the existing upstream. No confirmation prompts.
 
-Messages are short English imperative subjects, without a prefix or body:
+Messages are short, action-oriented subjects without a prefix or body. With `简体中文`, a message might look like this:
 
 ```text
-Simplify clipboard state and transfer handling
+简化剪贴板状态和传输处理
 ```
 
 The staged diff is sent to your configured API. Generation shows a status line and times out after 60 seconds per provider. Ignored files stay ignored. Failed generation leaves changes staged. Git errors pass through unchanged. A failed push leaves the local commit intact; retry with `git push`.
