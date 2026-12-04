@@ -250,11 +250,11 @@ func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout,
 	if err := git(ctx, dir, stdin, stdout, stderr, "add", "-A"); err != nil {
 		return err
 	}
-	var diff bytes.Buffer
-	if err := git(ctx, dir, stdin, &diff, stderr, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat", "--patch"); err != nil {
+	diff, err := stagedDiff(ctx, dir, stderr)
+	if err != nil {
 		return err
 	}
-	if diff.Len() == 0 {
+	if diff == "" {
 		if stdin == nil && action == "push" {
 			return git(ctx, dir, stdin, stdout, stderr, "push")
 		}
@@ -265,7 +265,7 @@ func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout,
 		return err
 	}
 	fmt.Fprintln(stdout, "Generating commit message...")
-	message, err := generateWithFallback(ctx, http.DefaultClient, c, diff.String(), stderr)
+	message, err := generateWithFallback(ctx, http.DefaultClient, c, diff, stderr)
 	if err != nil {
 		return err
 	}
