@@ -201,7 +201,7 @@ func generateProvider(ctx context.Context, client *http.Client, c providerConfig
 		if err != nil {
 			responseErr = fmt.Errorf("%s: %w", res.Status, err)
 		}
-		if res.StatusCode == http.StatusRequestTimeout || (res.StatusCode >= 500 && res.StatusCode < 600) {
+		if res.StatusCode == http.StatusPaymentRequired || res.StatusCode == http.StatusRequestTimeout || (res.StatusCode >= 500 && res.StatusCode < 600) {
 			return "", &providerFailure{err: responseErr}
 		}
 		return "", responseErr

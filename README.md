@@ -45,10 +45,10 @@ reasoning effort settings. Environment overrides apply only to the primary.
 ```
 
 Every command starts with the primary provider. Connection failures (including
-DNS errors and dropped connections), request timeouts, HTTP 408, and HTTP 5xx
+DNS errors and dropped connections), request timeouts, HTTP 402 (payment required), HTTP 408, and HTTP 5xx
 trigger one attempt with the fallback provider. Network errors cannot reliably
 distinguish a provider outage from a local connectivity problem. Authentication,
-model, parameter, quota/rate-limit errors (including HTTP 429), invalid messages,
+model, parameter, rate-limit errors (HTTP 429), invalid messages,
 and user cancellation do not trigger fallback. Each provider gets its own
 60-second timeout, so two attempts can take up to 120 seconds. If both fail, both
 errors are reported and changes remain staged. Omit `fallback` or set it to `null`
