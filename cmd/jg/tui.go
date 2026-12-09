@@ -340,7 +340,7 @@ func bold(s string) string {
 
 func renderButton(s string, enabled bool) string {
 	if enabled {
-		return "\x1b[7m" + s + "\x1b[0m"
+		return "\x1b[1;38;2;255;255;255;48;2;40;89;168m" + s + "\x1b[0m"
 	}
-	return "\x1b[2m" + s + "\x1b[0m"
+	return s
 }
