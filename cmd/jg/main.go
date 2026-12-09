@@ -270,12 +270,46 @@ func run(ctx context.Context, dir string, args []string, stdout, stderr io.Write
 }
 
 type actionOutcome struct {
-	model     string
-	committed bool
+	model        string
+	subject      string
+	committed    bool
+	pushed       bool
+	usedFallback bool
 }
 
 func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout, stderr io.Writer) (actionOutcome, error) {
+	return runActionWithProgress(ctx, dir, action, stdin, stdout, stderr, nil)
+}
+
+type phaseWriter struct {
+	onPhase      func(string)
+	usedFallback *bool
+}
+
+func (w phaseWriter) Write(p []byte) (int, error) {
+	text := strings.TrimSpace(string(p))
+	if text == tryingFallback {
+		if w.usedFallback != nil {
+			*w.usedFallback = true
+		}
+		if w.onPhase != nil {
+			w.onPhase("Primary provider unavailable, trying fallback…")
+		}
+	} else if text != "" && w.onPhase != nil {
+		w.onPhase(text)
+	}
+	return len(p), nil
+}
+
+func runActionWithProgress(ctx context.Context, dir, action string, stdin io.Reader, stdout, stderr io.Writer, onPhase func(string)) (actionOutcome, error) {
 	var outcome actionOutcome
+	emit := func(phase string) {
+		if onPhase != nil {
+			onPhase(phase)
+		}
+	}
+
+	emit("Staging changes…")
 	if err := git(ctx, dir, stdin, stdout, stderr, "add", "-A"); err != nil {
 		return outcome, err
 	}
@@ -285,7 +319,12 @@ func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout,
 	}
 	if diff == "" {
 		if action == "push" {
-			return outcome, push(ctx, dir, stdin, stdout, stderr)
+			emit("Pushing to remote…")
+			if err := push(ctx, dir, stdin, stdout, stderr); err != nil {
+				return outcome, err
+			}
+			outcome.pushed = true
+			return outcome, nil
 		}
 		return outcome, git(ctx, dir, stdin, stdout, stderr, "commit", "-m", "No changes")
 	}
@@ -293,18 +332,30 @@ func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout,
 	if err != nil {
 		return outcome, err
 	}
-	fmt.Fprintln(stdout, generatingMessage)
-	message, err := generateMessage(ctx, http.DefaultClient, c, diff, stderr)
+	var statusOut io.Writer = stderr
+	if onPhase != nil {
+		emit("Generating commit message…")
+		statusOut = phaseWriter{onPhase: onPhase, usedFallback: &outcome.usedFallback}
+	} else {
+		fmt.Fprintln(stdout, generatingMessage)
+	}
+	message, err := generateMessage(ctx, http.DefaultClient, c, diff, statusOut)
 	if err != nil {
 		return outcome, err
 	}
 	outcome.model = message.model
+	outcome.subject = message.subject
+	emit("Committing changes…")
 	if err := git(ctx, dir, stdin, stdout, stderr, "commit", "-m", message.subject); err != nil {
 		return outcome, err
 	}
 	outcome.committed = true
 	if action == "push" {
-		return outcome, push(ctx, dir, stdin, stdout, stderr)
+		emit("Pushing to remote…")
+		if err := push(ctx, dir, stdin, stdout, stderr); err != nil {
+			return outcome, err
+		}
+		outcome.pushed = true
 	}
 	return outcome, nil
 }

@@ -60,12 +60,13 @@ to use only the primary provider.
 jg
 ```
 
-Open the Chinese-language Git panel from any directory inside a repository. The panel
-checks the working tree about every 300 ms and uses Git's status colors.
-Click **提交** (`c`) to stage and
-commit all changes, or **推送** (`p`) to commit any changes and push. With a
-clean working tree, **Push** sends existing commits.
-Scroll with the mouse wheel or arrow keys. Press `q` to quit.
+Open the live Git panel from any directory inside a repository. The panel
+checks the working tree about every 300 ms, shows branch and ahead/behind status,
+and uses Git's status colors.
+Click **Commit** (`c`) to stage and
+commit all changes, or **Push** (`p`) to commit any changes and push. With a
+clean working tree and unpushed commits, **Push** sends existing commits.
+Scroll with the mouse wheel or arrow keys. Press `r` to refresh or `q` to quit.
 
 For one-shot commands:
 
