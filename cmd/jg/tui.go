@@ -26,8 +26,8 @@ var (
 
 const (
 	statusInterval = 300 * time.Millisecond
-	commitButton   = "  Commit  "
-	pushButton     = "  Push  "
+	commitButton   = "  提交  "
+	pushButton     = "  推送  "
 	buttonGap      = "  "
 	buttonRow      = 2
 	minPanelWidth  = 24
@@ -41,8 +41,8 @@ type statusSnapshot struct {
 
 type refreshStatus struct{}
 type actionResult struct {
+	actionOutcome
 	output string
-	model  string
 	failed bool
 }
 
@@ -132,11 +132,12 @@ func (m *gitPanel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scroll(3)
 		case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress &&
 			msg.Y == buttonRow && m.width >= minPanelWidth && m.height >= minPanelHeight:
-			pushStart := len(commitButton) + len(buttonGap)
+			commitWidth := ansi.StringWidth(commitButton)
+			pushStart := commitWidth + ansi.StringWidth(buttonGap)
 			switch {
-			case msg.X >= 0 && msg.X < len(commitButton):
+			case msg.X >= 0 && msg.X < commitWidth:
 				return m, m.start("commit")
-			case msg.X >= pushStart && msg.X < pushStart+len(pushButton):
+			case msg.X >= pushStart && msg.X < pushStart+ansi.StringWidth(pushButton):
 				return m, m.start("push")
 			}
 		}
@@ -157,12 +158,12 @@ func (m *gitPanel) start(action string) tea.Cmd {
 	m.scroll(0)
 	return func() tea.Msg {
 		var output bytes.Buffer
-		model, err := runAction(m.ctx, m.dir, action, nil, &output, &output)
+		outcome, err := runAction(m.ctx, m.dir, action, nil, &output, &output)
 		var gitErr *exec.ExitError
 		if err != nil && (output.Len() == 0 || !errors.As(err, &gitErr)) {
 			fmt.Fprintln(&output, err)
 		}
-		return actionResult{output: output.String(), model: model, failed: err != nil}
+		return actionResult{actionOutcome: outcome, output: output.String(), failed: err != nil}
 	}
 }
 
@@ -187,7 +188,7 @@ func (m *gitPanel) fileRows() int {
 
 func (m *gitPanel) View() string {
 	if m.width < minPanelWidth || m.height < minPanelHeight {
-		return ansi.Truncate("Enlarge the Git panel", m.width, "…")
+		return ansi.Truncate("请放大 Git 面板", m.width, "…")
 	}
 	files := m.statusLines()
 	rows := []string{
@@ -195,17 +196,19 @@ func (m *gitPanel) View() string {
 		"",
 		renderButton(commitButton, m.canCommit()) + buttonGap + renderButton(pushButton, m.busy == ""),
 		"",
-		bold("Working tree") + m.fileCount(),
+		bold("工作区") + m.fileCount(),
 	}
 	rows = append(rows, files...)
 	for range m.fileRows() - len(files) {
 		rows = append(rows, "")
 	}
-	activity := bold("Activity")
-	if m.result.failed {
-		activity += "  " + activityColor("31", "Failed")
+	activity := bold("操作记录")
+	if m.result.failed && m.result.committed {
+		activity += "  " + activityColor("32", "已提交") + "  " + activityColor("31", "推送失败")
+	} else if m.result.failed {
+		activity += "  " + activityColor("31", "失败")
 	} else if m.result.output != "" {
-		activity += "  " + activityColor("32", "Done")
+		activity += "  " + activityColor("32", "完成")
 	}
 	// In a short pane, use the separator row for the model.
 	if m.result.model == "" || m.height > 8+m.fileRows()+m.outputRows() {
@@ -214,14 +217,14 @@ func (m *gitPanel) View() string {
 	rows = append(rows, activity)
 	if m.result.model != "" {
 		model := strings.Join(strings.Fields(cleanPanelText(m.result.model)), " ")
-		rows = append(rows, "  "+bold("Model")+"  "+activityColor("34", model))
+		rows = append(rows, "  "+bold("模型")+"  "+activityColor("34", model))
 	}
 	output := m.activityLines()
 	rows = append(rows, output...)
 	for range m.outputRows() - len(output) {
 		rows = append(rows, "")
 	}
-	rows = append(rows, "c Commit   p Push   q Quit")
+	rows = append(rows, "c 提交  p 推送  q 退出")
 	for i, row := range rows {
 		rows[i] = ansi.Truncate(row, m.width, "…")
 	}
@@ -231,11 +234,11 @@ func (m *gitPanel) View() string {
 func (m *gitPanel) statusLines() []string {
 	switch {
 	case m.status == nil:
-		return []string{"Checking working tree…"}
+		return []string{"正在检查工作区…"}
 	case m.status.err != "":
-		return []string{"Status failed: " + strings.ReplaceAll(cleanPanelText(m.status.err), "\n", " ")}
+		return []string{"无法读取工作区状态 · " + strings.ReplaceAll(cleanPanelText(m.status.err), "\n", " ")}
 	case len(m.status.files) == 0:
-		return []string{"Working tree clean"}
+		return []string{"工作区无改动"}
 	default:
 		end := min(m.offset+m.fileRows(), len(m.status.files))
 		return m.status.files[m.offset:end]
@@ -248,27 +251,49 @@ func (m *gitPanel) fileCount() string {
 	}
 	total := len(m.status.files)
 	if total <= m.fileRows() {
-		return fmt.Sprintf("  %d", total)
+		return fmt.Sprintf("  %d 个文件", total)
 	}
-	return fmt.Sprintf("  %d–%d of %d", m.offset+1, min(total, m.offset+m.fileRows()), total)
+	return fmt.Sprintf("  %d–%d / %d", m.offset+1, min(total, m.offset+m.fileRows()), total)
 }
 
 func (m *gitPanel) activityLines() []string {
 	switch m.busy {
 	case "commit":
-		return []string{"  Committing…"}
+		return []string{"  正在提交…"}
 	case "push":
-		return []string{"  Pushing…"}
+		return []string{"  正在推送…"}
 	}
 	lines := strings.Split(strings.TrimSpace(cleanPanelText(m.result.output)), "\n")
-	rows := make([]string, m.outputRows())
+	limit := m.outputRows()
+	var diagnostic string
+	if m.result.failed {
+		for i, raw := range lines {
+			line := strings.TrimSpace(raw)
+			if strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:") {
+				diagnostic = "  " + activityColor("31", ansi.Truncate(line, m.width-2, "…"))
+				lines = lines[i+1:]
+				limit--
+				break
+			}
+		}
+	}
+	rows := make([]string, limit)
 	next := len(rows)
 	for i := len(lines) - 1; i >= 0 && next > 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		color := outputColor(line, m.result.failed && next == len(rows))
+		color := outputColor(line, m.result.failed && diagnostic == "" && next == len(rows))
+		switch line {
+		case noUpstream:
+			line = "请先手动设置上游分支"
+			color = "33"
+		case generatingMessage:
+			line = "正在生成提交消息…"
+		case tryingFallback:
+			line = "主服务不可用，正在尝试备用模型…"
+		}
 		indent := "  "
 		if strings.HasPrefix(lines[i], " ") {
 			indent += "  "
@@ -285,6 +310,9 @@ func (m *gitPanel) activityLines() []string {
 		rows[next] = indent + activityColor(color, first)
 		rows[next+1] = indent + "  " + activityColor(color, ansi.Truncate(continuation, width-2, "…"))
 	}
+	if diagnostic != "" {
+		return append([]string{diagnostic}, rows[next:]...)
+	}
 	return rows[next:]
 }
 
@@ -294,7 +322,7 @@ func outputColor(line string, lastFailedLine bool) string {
 		return "31"
 	case strings.HasPrefix(line, "warning:"), strings.HasPrefix(line, "Primary provider unavailable"):
 		return "33"
-	case strings.HasPrefix(line, "["), strings.HasPrefix(line, "To "), strings.Contains(line, " -> "):
+	case strings.HasPrefix(line, "["), strings.Contains(line, " -> "):
 		return "32"
 	default:
 		return ""

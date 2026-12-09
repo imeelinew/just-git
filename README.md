@@ -60,11 +60,11 @@ to use only the primary provider.
 jg
 ```
 
-Open the live Git panel from any directory inside a repository. The panel
+Open the Chinese-language Git panel from any directory inside a repository. The panel
 checks the working tree about every 300 ms and uses Git's status colors.
-Click **Commit** (`c`) to stage and
-commit all changes, or **Push** (`p`) to commit any changes and push to the
-existing upstream. With a clean working tree, **Push** sends existing commits.
+Click **提交** (`c`) to stage and
+commit all changes, or **推送** (`p`) to commit any changes and push. With a
+clean working tree, **Push** sends existing commits.
 Scroll with the mouse wheel or arrow keys. Press `q` to quit.
 
 For one-shot commands:
@@ -74,7 +74,7 @@ jg commit
 jg push
 ```
 
-Both commands stage and commit all changes across the repository, including new files and deletions. `push` then runs `git push` using the existing upstream. No confirmation prompts.
+Both commands stage and commit all changes across the repository, including new files and deletions. `push` requires the current branch to have an upstream. Set it manually before pushing from `jg`.
 
 Messages are short, action-oriented subjects without a prefix or body. With `简体中文`, a message might look like this:
 
