@@ -42,6 +42,7 @@ type statusSnapshot struct {
 type refreshStatus struct{}
 type actionResult struct {
 	output string
+	model  string
 	failed bool
 }
 
@@ -73,7 +74,7 @@ func (m *gitPanel) readStatus() tea.Msg {
 	defer cancel()
 	var out, diagnostics bytes.Buffer
 	err := git(ctx, m.dir, nil, &out, &diagnostics,
-		"--no-optional-locks", "-c", "core.quotePath=false", "-c", "color.status=always",
+		"--no-optional-locks", "-c", "color.status=always",
 		"status", "--short", "--no-branch", "--no-show-stash", "--untracked-files=all")
 	if err != nil {
 		if diagnostics.Len() == 0 {
@@ -156,12 +157,12 @@ func (m *gitPanel) start(action string) tea.Cmd {
 	m.scroll(0)
 	return func() tea.Msg {
 		var output bytes.Buffer
-		err := runAction(m.ctx, m.dir, action, nil, &output, &output)
+		model, err := runAction(m.ctx, m.dir, action, nil, &output, &output)
 		var gitErr *exec.ExitError
 		if err != nil && (output.Len() == 0 || !errors.As(err, &gitErr)) {
 			fmt.Fprintln(&output, err)
 		}
-		return actionResult{output: strings.TrimSpace(output.String()), failed: err != nil}
+		return actionResult{output: output.String(), model: model, failed: err != nil}
 	}
 }
 
@@ -172,12 +173,16 @@ func (m *gitPanel) scroll(step int) {
 }
 
 func (m *gitPanel) outputRows() int {
-	return max(1, min(5, m.height/4, m.height-9))
+	return max(1, min(7, m.height/4, m.height-9))
 }
 
 func (m *gitPanel) fileRows() int {
 	// The remaining rows are for the header, buttons, section titles, and footer.
-	return max(1, m.height-8-m.outputRows())
+	rows := m.height - 8 - m.outputRows()
+	if m.result.model != "" {
+		rows--
+	}
+	return max(1, rows)
 }
 
 func (m *gitPanel) View() string {
@@ -196,13 +201,21 @@ func (m *gitPanel) View() string {
 	for range m.fileRows() - len(files) {
 		rows = append(rows, "")
 	}
-	activity := "Activity"
+	activity := bold("Activity")
 	if m.result.failed {
-		activity += " · Failed"
+		activity += "  " + activityColor("31", "Failed")
 	} else if m.result.output != "" {
-		activity += " · Done"
+		activity += "  " + activityColor("32", "Done")
 	}
-	rows = append(rows, "", bold(activity))
+	// In a short pane, use the separator row for the model.
+	if m.result.model == "" || m.height > 8+m.fileRows()+m.outputRows() {
+		rows = append(rows, "")
+	}
+	rows = append(rows, activity)
+	if m.result.model != "" {
+		model := strings.Join(strings.Fields(cleanPanelText(m.result.model)), " ")
+		rows = append(rows, "  "+bold("Model")+"  "+activityColor("34", model))
+	}
 	output := m.activityLines()
 	rows = append(rows, output...)
 	for range m.outputRows() - len(output) {
@@ -243,15 +256,56 @@ func (m *gitPanel) fileCount() string {
 func (m *gitPanel) activityLines() []string {
 	switch m.busy {
 	case "commit":
-		return []string{"Committing…"}
+		return []string{"  Committing…"}
 	case "push":
-		return []string{"Pushing…"}
+		return []string{"  Pushing…"}
 	}
-	if m.result.output == "" {
-		return nil
+	lines := strings.Split(strings.TrimSpace(cleanPanelText(m.result.output)), "\n")
+	rows := make([]string, m.outputRows())
+	next := len(rows)
+	for i := len(lines) - 1; i >= 0 && next > 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		color := outputColor(line, m.result.failed && next == len(rows))
+		indent := "  "
+		if strings.HasPrefix(lines[i], " ") {
+			indent += "  "
+		}
+		width := m.width - len(indent)
+		if ansi.StringWidth(line) <= width || next == 1 {
+			next--
+			rows[next] = indent + activityColor(color, ansi.Truncate(line, width, "…"))
+			continue
+		}
+		first, continuation, _ := strings.Cut(ansi.Wrap(line, width-2, ""), "\n")
+		continuation = strings.Join(strings.Fields(continuation), " ")
+		next -= 2
+		rows[next] = indent + activityColor(color, first)
+		rows[next+1] = indent + "  " + activityColor(color, ansi.Truncate(continuation, width-2, "…"))
 	}
-	lines := strings.Split(ansi.Hardwrap(cleanPanelText(m.result.output), m.width, false), "\n")
-	return lines[max(0, len(lines)-m.outputRows()):]
+	return rows[next:]
+}
+
+func outputColor(line string, lastFailedLine bool) string {
+	switch {
+	case lastFailedLine, strings.HasPrefix(line, "fatal:"), strings.HasPrefix(line, "error:"), strings.HasPrefix(line, "!"):
+		return "31"
+	case strings.HasPrefix(line, "warning:"), strings.HasPrefix(line, "Primary provider unavailable"):
+		return "33"
+	case strings.HasPrefix(line, "["), strings.HasPrefix(line, "To "), strings.Contains(line, " -> "):
+		return "32"
+	default:
+		return ""
+	}
+}
+
+func activityColor(color, s string) string {
+	if color == "" {
+		return s
+	}
+	return "\x1b[" + color + "m" + s + "\x1b[0m"
 }
 
 func colorStatusFilename(line string) string {

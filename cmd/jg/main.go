@@ -120,6 +120,7 @@ func transportFailure(err error) error {
 
 // Git writes diagnostics directly to stderr; main must not wrap them.
 func git(ctx context.Context, dir string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
+	args = append([]string{"-c", "core.quotePath=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Stdin = stdin
@@ -136,6 +137,16 @@ func generate(ctx context.Context, client *http.Client, c config, diff string) (
 }
 
 func generateWithFallback(ctx context.Context, client *http.Client, c config, diff string, status io.Writer) (string, error) {
+	message, err := generateMessage(ctx, client, c, diff, status)
+	return message.subject, err
+}
+
+type commitMessage struct {
+	subject string
+	model   string
+}
+
+func generateMessage(ctx context.Context, client *http.Client, c config, diff string, status io.Writer) (commitMessage, error) {
 	language := strings.TrimSpace(c.CommitLanguage)
 	if language == "" {
 		language = "English"
@@ -149,12 +160,12 @@ func generateWithFallback(ctx context.Context, client *http.Client, c config, di
 	fmt.Fprintln(status, "Primary provider unavailable; trying fallback provider...")
 	message, fallbackErr := generateProvider(ctx, client, *c.Fallback, prompt, diff)
 	if fallbackErr != nil {
-		return "", fmt.Errorf("primary provider: %w; fallback provider: %w", err, fallbackErr)
+		return commitMessage{}, fmt.Errorf("primary provider: %w; fallback provider: %w", err, fallbackErr)
 	}
 	return message, nil
 }
 
-func generateProvider(ctx context.Context, client *http.Client, c providerConfig, prompt, diff string) (string, error) {
+func generateProvider(ctx context.Context, client *http.Client, c providerConfig, prompt, diff string) (commitMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	type thinkingMode struct {
@@ -180,11 +191,11 @@ func generateProvider(ctx context.Context, client *http.Client, c providerConfig
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return commitMessage{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return commitMessage{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -192,7 +203,7 @@ func generateProvider(ctx context.Context, client *http.Client, c providerConfig
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return "", transportFailure(err)
+		return commitMessage{}, transportFailure(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -202,11 +213,12 @@ func generateProvider(ctx context.Context, client *http.Client, c providerConfig
 			responseErr = fmt.Errorf("%s: %w", res.Status, err)
 		}
 		if res.StatusCode == http.StatusPaymentRequired || res.StatusCode == http.StatusRequestTimeout || (res.StatusCode >= 500 && res.StatusCode < 600) {
-			return "", &providerFailure{err: responseErr}
+			return commitMessage{}, &providerFailure{err: responseErr}
 		}
-		return "", responseErr
+		return commitMessage{}, responseErr
 	}
 	var result struct {
+		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
@@ -214,16 +226,20 @@ func generateProvider(ctx context.Context, client *http.Client, c providerConfig
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
-		return "", transportFailure(err)
+		return commitMessage{}, transportFailure(err)
 	}
 	if len(result.Choices) == 0 {
-		return "", errors.New("Empty commit message")
+		return commitMessage{}, errors.New("Empty commit message")
 	}
 	message := strings.TrimSpace(result.Choices[0].Message.Content)
 	if message == "" || strings.ContainsAny(message, "\r\n") {
-		return "", errors.New("Expected a single-line commit message")
+		return commitMessage{}, errors.New("Expected a single-line commit message")
 	}
-	return message, nil
+	model := strings.TrimSpace(result.Model)
+	if model == "" {
+		model = c.Model
+	}
+	return commitMessage{subject: message, model: model}, nil
 }
 
 func run(ctx context.Context, dir string, args []string, stdout, stderr io.Writer) error {
@@ -243,39 +259,40 @@ func run(ctx context.Context, dir string, args []string, stdout, stderr io.Write
 	if panel {
 		return runPanel(ctx, dir, stdout)
 	}
-	return runAction(ctx, dir, args[0], os.Stdin, stdout, stderr)
+	_, err := runAction(ctx, dir, args[0], os.Stdin, stdout, stderr)
+	return err
 }
 
-func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout, stderr io.Writer) error {
+func runAction(ctx context.Context, dir, action string, stdin io.Reader, stdout, stderr io.Writer) (string, error) {
 	if err := git(ctx, dir, stdin, stdout, stderr, "add", "-A"); err != nil {
-		return err
+		return "", err
 	}
 	diff, err := stagedDiff(ctx, dir, stderr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if diff == "" {
 		if stdin == nil && action == "push" {
-			return git(ctx, dir, stdin, stdout, stderr, "push")
+			return "", git(ctx, dir, stdin, stdout, stderr, "push")
 		}
-		return git(ctx, dir, stdin, stdout, stderr, "commit", "-m", "No changes")
+		return "", git(ctx, dir, stdin, stdout, stderr, "commit", "-m", "No changes")
 	}
 	c, err := loadConfig()
 	if err != nil {
-		return err
+		return "", err
 	}
 	fmt.Fprintln(stdout, "Generating commit message...")
-	message, err := generateWithFallback(ctx, http.DefaultClient, c, diff, stderr)
+	message, err := generateMessage(ctx, http.DefaultClient, c, diff, stderr)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := git(ctx, dir, stdin, stdout, stderr, "commit", "-m", message); err != nil {
-		return err
+	if err := git(ctx, dir, stdin, stdout, stderr, "commit", "-m", message.subject); err != nil {
+		return message.model, err
 	}
 	if action == "push" {
-		return git(ctx, dir, stdin, stdout, stderr, "push")
+		return message.model, git(ctx, dir, stdin, stdout, stderr, "push")
 	}
-	return nil
+	return message.model, nil
 }
 
 func main() {
