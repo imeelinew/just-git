@@ -13,5 +13,4 @@ echo "Building ship..."
 )
 
 echo "Installed: $INSTALL_DIR/ship"
-"$INSTALL_DIR/ship" install-skill
 "$INSTALL_DIR/ship" version

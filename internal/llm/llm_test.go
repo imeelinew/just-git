@@ -35,15 +35,25 @@ func TestLanguageHelpers(t *testing.T) {
 	}
 }
 
-func TestBuildPromptIncludesHistory(t *testing.T) {
-	p := BuildPrompt(LangAuto, []string{"feat: add ship CLI", "fix: clamp scroll"})
-	if !strings.Contains(p, "Recent repository commits") || !strings.Contains(p, "feat: add ship CLI") {
-		t.Fatalf("expected history in auto prompt, got:\n%s", p)
+func TestBuildPromptRespectsExplicitLanguageWithoutHistoryPollution(t *testing.T) {
+	history := []string{"修复侧栏滚动边界", "重构 TUI 界面"}
+
+	pAuto := BuildPrompt(LangAuto, history)
+	if !strings.Contains(pAuto, "Recent repository commits") || !strings.Contains(pAuto, "修复侧栏滚动边界") {
+		t.Fatalf("expected history in auto prompt, got:\n%s", pAuto)
 	}
 
-	pZH := BuildPrompt(LangZH, []string{"feat: add ship CLI"})
-	if !strings.Contains(pZH, `"简体中文"`) {
-		t.Fatalf("expected requested language in prompt, got:\n%s", pZH)
+	pEN := BuildPrompt(LangEN, history)
+	if !strings.Contains(pEN, "strictly in English") {
+		t.Fatalf("expected strict English directive, got:\n%s", pEN)
+	}
+	if strings.Contains(pEN, "修复侧栏滚动边界") || strings.Contains(pEN, "Recent repository commits") {
+		t.Fatalf("explicit English prompt must NOT include Chinese history examples, got:\n%s", pEN)
+	}
+
+	pZH := BuildPrompt(LangZH, []string{"Add feature"})
+	if !strings.Contains(pZH, "strictly in 简体中文") || strings.Contains(pZH, "Add feature") {
+		t.Fatalf("explicit Chinese prompt must NOT include English history examples, got:\n%s", pZH)
 	}
 }
 
@@ -61,8 +71,8 @@ func TestGenerateFallbackOn5xx(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
-		if !strings.Contains(body.Messages[0]["content"], "feat: prior commit") {
-			t.Errorf("expected recent commits in system prompt, got %q", body.Messages[0]["content"])
+		if !strings.Contains(body.Messages[0]["content"], "strictly in 简体中文") {
+			t.Errorf("expected explicit Chinese directive in prompt, got %q", body.Messages[0]["content"])
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "backup-model",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,17 +14,15 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/fsnotify/fsnotify"
 
+	"github.com/imeelinew/ship/internal/action"
 	"github.com/imeelinew/ship/internal/gitx"
 	"github.com/imeelinew/ship/internal/llm"
-	"github.com/imeelinew/ship/internal/ops"
-	"github.com/imeelinew/ship/internal/state"
+	"github.com/imeelinew/ship/internal/prefs"
 )
 
 const (
-	statusInterval   = 1500 * time.Millisecond
-	fsDebounce       = 80 * time.Millisecond
+	statusInterval   = 800 * time.Millisecond
 	spinnerInterval  = 80 * time.Millisecond
 	mouseScrollLines = 2
 	toolbarRow       = 2
@@ -37,8 +36,6 @@ var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 // Adaptive palette for both light and dark terminals.
 var (
 	colorAccent      = lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#3B82F6"}
-	colorAgentBG     = lipgloss.AdaptiveColor{Light: "#EDE9FE", Dark: "#2E1065"}
-	colorAgentFG     = lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#C4B5FD"}
 	colorSuccess     = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
 	colorError       = lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
 	colorWarning     = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
@@ -111,12 +108,6 @@ var (
 			Bold(true).
 			Foreground(colorAccent)
 
-	styleAgentBadge = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorAgentFG).
-			Background(colorAgentBG).
-			Padding(0, 1)
-
 	styleModelBadge = lipgloss.NewStyle().
 			Foreground(colorModelFG).
 			Background(colorModelBG).
@@ -160,12 +151,6 @@ type statusMsg struct {
 	err  string
 }
 
-type stateMsg struct {
-	repo state.RepoState
-}
-
-type fsEventMsg struct{}
-
 type refreshTickMsg struct {
 	seq int
 }
@@ -179,15 +164,20 @@ type actionPhaseMsg struct {
 
 type actionDoneMsg struct {
 	seq    int
-	event  state.ActionEvent
-	failed bool
+	result actionResult
+}
+
+type actionResult struct {
+	action.Outcome
+	action     string
+	errText    string
+	failed     bool
+	finishedAt time.Time
 }
 
 type Model struct {
 	ctx           context.Context
-	store         *state.Store
 	dir           string
-	gitDir        string
 	width, height int
 
 	status         *gitx.StatusSnapshot
@@ -202,17 +192,15 @@ type Model struct {
 	languages []string
 	language  string
 
-	repoState  state.RepoState
-	localBusy  string
-	localPhase string
+	busy       string
+	phase      string
 	spinnerIdx int
-	spinning   bool
 	actionSeq  int
 	actionCh   <-chan tea.Msg
-	fsCh       <-chan struct{}
+	result     *actionResult
 }
 
-func NewModel(ctx context.Context, st *state.Store, dir string) *Model {
+func NewModel(ctx context.Context, dir string) *Model {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -221,38 +209,24 @@ func NewModel(ctx context.Context, st *state.Store, dir string) *Model {
 	langs := llm.AvailableLanguages(cfg)
 
 	lang := cfg.CommitLanguage
-	var repoSnap state.RepoState
-	if st != nil {
-		if snap, err := st.RepoSnapshot(root); err == nil {
-			repoSnap = snap
-			if strings.TrimSpace(snap.Language) != "" {
-				lang = snap.Language
-			}
-		}
+	if saved := strings.TrimSpace(prefs.GetLanguage(root)); saved != "" {
+		lang = saved
 	}
 	lang = llm.NormalizeLanguage(lang)
-	gitDir, _ := gitx.GitDir(ctx, root)
 
 	return &Model{
 		ctx:       ctx,
-		store:     st,
 		dir:       root,
-		gitDir:    gitDir,
 		languages: langs,
 		language:  lang,
-		repoState: repoSnap,
 	}
 }
 
-func Run(ctx context.Context, st *state.Store, dir string, stdout io.Writer) error {
+func Run(ctx context.Context, dir string, stdout io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	m := NewModel(ctx, st, dir)
-	fsCh, closeWatch := startWatcher(ctx, st, m.gitDir)
-	defer closeWatch()
-	m.fsCh = fsCh
-
+	m := NewModel(ctx, dir)
 	program := tea.NewProgram(
 		m,
 		tea.WithContext(ctx),
@@ -265,103 +239,6 @@ func Run(ctx context.Context, st *state.Store, dir string, stdout io.Writer) err
 		return nil
 	}
 	return err
-}
-
-func shouldNotifyFSEvent(ev fsnotify.Event, statePath, gitDir string) bool {
-	const relevantOps = fsnotify.Write | fsnotify.Create | fsnotify.Rename
-	if ev.Op&relevantOps == 0 {
-		return false
-	}
-	cleaned := filepath.Clean(ev.Name)
-	if statePath != "" && cleaned == filepath.Clean(statePath) {
-		return true
-	}
-	if gitDir != "" && filepath.Clean(filepath.Dir(cleaned)) == filepath.Clean(gitDir) {
-		switch filepath.Base(cleaned) {
-		case "HEAD", "index", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "packed-refs":
-			return true
-		}
-	}
-	return false
-}
-
-func startWatcher(ctx context.Context, st *state.Store, gitDir string) (<-chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return nil, func() {}
-	}
-	var statePath string
-	if st != nil {
-		statePath = st.Path()
-		_ = watcher.Add(st.Dir())
-	}
-	if gitDir != "" {
-		_ = watcher.Add(gitDir)
-	}
-
-	go func() {
-		defer watcher.Close()
-		var timer *time.Timer
-		var timerC <-chan time.Time
-		defer func() {
-			if timer != nil {
-				timer.Stop()
-			}
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case ev, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				if !shouldNotifyFSEvent(ev, statePath, gitDir) {
-					continue
-				}
-				if timer == nil {
-					timer = time.NewTimer(fsDebounce)
-					timerC = timer.C
-				} else {
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(fsDebounce)
-				}
-			case <-timerC:
-				timerC = nil
-				timer = nil
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			case _, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-			}
-		}
-	}()
-
-	return ch, func() { _ = watcher.Close() }
-}
-
-func waitFS(ch <-chan struct{}) tea.Cmd {
-	if ch == nil {
-		return nil
-	}
-	return func() tea.Msg {
-		_, ok := <-ch
-		if !ok {
-			return nil
-		}
-		return fsEventMsg{}
-	}
 }
 
 func waitActionMsg(ch <-chan tea.Msg) tea.Cmd {
@@ -393,16 +270,7 @@ func (m *Model) requestStatusRefresh() tea.Cmd {
 }
 
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{
-		m.requestStatusRefresh(),
-		m.readStateCmd(),
-		waitFS(m.fsCh),
-	}
-	if m.isBusy() {
-		m.spinning = true
-		cmds = append(cmds, tickSpinner())
-	}
-	return tea.Batch(cmds...)
+	return m.requestStatusRefresh()
 }
 
 func (m *Model) readStatusCmd(seq int) tea.Cmd {
@@ -418,62 +286,6 @@ func (m *Model) readStatusCmd(seq int) tea.Cmd {
 		head, _ := gitx.HeadCommit(c, dir)
 		return statusMsg{seq: seq, snap: snap, head: head}
 	}
-}
-
-func (m *Model) readStateCmd() tea.Cmd {
-	st := m.store
-	dir := m.dir
-	if st == nil {
-		return nil
-	}
-	return func() tea.Msg {
-		snap, err := st.RepoSnapshot(dir)
-		if err != nil {
-			return nil
-		}
-		return stateMsg{repo: snap}
-	}
-}
-
-func (m *Model) isBusy() bool {
-	return m.localBusy != "" || m.repoState.InProgress != nil
-}
-
-func (m *Model) activeActor() string {
-	if m.localBusy != "" {
-		return state.ActorManual
-	}
-	if m.repoState.InProgress != nil {
-		return m.repoState.InProgress.Actor
-	}
-	return ""
-}
-
-func (m *Model) activeAction() string {
-	if m.localBusy != "" {
-		return m.localBusy
-	}
-	if m.repoState.InProgress != nil {
-		return m.repoState.InProgress.Action
-	}
-	return ""
-}
-
-func (m *Model) activePhase() string {
-	if m.localBusy != "" {
-		return m.localPhase
-	}
-	if m.repoState.InProgress != nil {
-		return m.repoState.InProgress.Phase
-	}
-	return ""
-}
-
-func (m *Model) latestEvent() *state.ActionEvent {
-	if len(m.repoState.History) == 0 {
-		return nil
-	}
-	return &m.repoState.History[0]
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -505,45 +317,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case refreshTickMsg:
 		if msg.seq == m.statusSeq {
-			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
-		}
-
-	case fsEventMsg:
-		return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd(), waitFS(m.fsCh))
-
-	case stateMsg:
-		m.repoState = msg.repo
-		if strings.TrimSpace(msg.repo.Language) != "" {
-			m.language = llm.NormalizeLanguage(msg.repo.Language)
-		}
-		if m.isBusy() && !m.spinning {
-			m.spinning = true
-			return m, tickSpinner()
+			return m, m.requestStatusRefresh()
 		}
 
 	case spinnerTickMsg:
-		if m.isBusy() {
+		if m.busy != "" {
 			m.spinnerIdx = (m.spinnerIdx + 1) % len(spinnerFrames)
 			return m, tickSpinner()
 		}
-		m.spinning = false
 
 	case actionPhaseMsg:
-		if msg.seq == m.actionSeq && m.localBusy != "" {
-			m.localPhase = msg.phase
+		if msg.seq == m.actionSeq && m.busy != "" {
+			m.phase = msg.phase
 			return m, waitActionMsg(m.actionCh)
 		}
 
 	case actionDoneMsg:
 		if msg.seq == m.actionSeq {
-			m.localBusy = ""
-			m.localPhase = ""
+			m.busy = ""
+			m.phase = ""
 			m.actionCh = nil
-			m.repoState.InProgress = nil
-			m.repoState.History = append([]state.ActionEvent{msg.event}, m.repoState.History...)
+			res := msg.result
+			m.result = &res
 			m.minStatusSeq = m.statusSeq + 1
 			m.scrollBy(0)
-			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
+			return m, m.requestStatusRefresh()
 		}
 
 	case tea.KeyMsg:
@@ -551,13 +349,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "c":
-			return m, m.startManual("commit")
+			return m, m.start("commit")
 		case "p":
-			return m, m.startManual("push")
+			return m, m.start("push")
 		case "l":
 			m.cycleLanguage()
 		case "r":
-			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
+			return m, m.requestStatusRefresh()
 		case "up", "k":
 			m.scrollBy(-1)
 		case "down", "j":
@@ -583,9 +381,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b := m.toolbarBounds()
 			switch {
 			case msg.X >= b.commitStart && msg.X < b.commitEnd:
-				return m, m.startManual("commit")
+				return m, m.start("commit")
 			case msg.X >= b.pushStart && msg.X < b.pushEnd:
-				return m, m.startManual("push")
+				return m, m.start("push")
 			case msg.X >= b.langStart && msg.X < b.langEnd:
 				m.cycleLanguage()
 			}
@@ -596,48 +394,46 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) cycleLanguage() {
 	m.language = llm.NextLanguage(m.language, m.languages)
-	if m.store != nil {
-		_ = m.store.SetLanguage(m.dir, m.language)
-	}
+	_ = prefs.SetLanguage(m.dir, m.language)
 }
 
 func (m *Model) canCommit() bool {
-	return !m.isBusy() && m.status != nil && m.statusErr == "" && len(m.status.Files) > 0
+	return m.busy == "" && m.status != nil && m.statusErr == "" && len(m.status.Files) > 0
 }
 
 func (m *Model) canPush() bool {
-	if m.isBusy() || m.status == nil || m.statusErr != "" {
+	if m.busy != "" || m.status == nil || m.statusErr != "" {
 		return false
 	}
 	return len(m.status.Files) > 0 || m.status.Ahead > 0
 }
 
-func (m *Model) startManual(action string) tea.Cmd {
-	if m.isBusy() {
+func (m *Model) start(kind string) tea.Cmd {
+	if m.busy != "" {
 		return nil
 	}
-	if action == "commit" && !m.canCommit() {
+	if kind == "commit" && !m.canCommit() {
 		return nil
 	}
-	if action == "push" && !m.canPush() {
+	if kind == "push" && !m.canPush() {
 		return nil
 	}
 
 	m.actionSeq++
 	seq := m.actionSeq
-	m.localBusy = action
+	m.busy = kind
 	m.spinnerIdx = 0
-	if action == "push" && m.status != nil && len(m.status.Files) == 0 {
-		m.localPhase = "Pushing to remote…"
+	if kind == "push" && m.status != nil && len(m.status.Files) == 0 {
+		m.phase = "Pushing to remote…"
 	} else {
-		m.localPhase = "Staging changes…"
+		m.phase = "Staging changes…"
 	}
+	m.result = nil
 
 	ch := make(chan tea.Msg, 16)
 	m.actionCh = ch
 
 	ctx := m.ctx
-	st := m.store
 	dir := m.dir
 	lang := m.language
 	go func() {
@@ -648,26 +444,30 @@ func (m *Model) startManual(action string) tea.Cmd {
 			default:
 			}
 		}
-		out, err := ops.Run(ctx, st, ops.Options{
+		out, err := action.Run(ctx, action.Options{
 			Dir:      dir,
-			Action:   action,
-			Actor:    state.ActorManual,
+			Action:   kind,
 			Language: lang,
 			OnPhase:  onPhase,
 		})
-		ch <- actionDoneMsg{
-			seq:    seq,
-			event:  out.Event,
-			failed: err != nil,
+		res := actionResult{
+			Outcome:    out,
+			action:     kind,
+			failed:     err != nil,
+			finishedAt: time.Now(),
 		}
+		if err != nil {
+			var gitErr *exec.ExitError
+			if strings.TrimSpace(out.Output) != "" && errors.As(err, &gitErr) {
+				res.errText = strings.TrimSpace(out.Output)
+			} else {
+				res.errText = strings.TrimSpace(err.Error())
+			}
+		}
+		ch <- actionDoneMsg{seq: seq, result: res}
 	}()
 
-	cmds := []tea.Cmd{waitActionMsg(ch)}
-	if !m.spinning {
-		m.spinning = true
-		cmds = append(cmds, tickSpinner())
-	}
-	return tea.Batch(cmds...)
+	return tea.Batch(waitActionMsg(ch), tickSpinner())
 }
 
 func (m *Model) padX() int {
@@ -682,9 +482,6 @@ func (m *Model) contentWidth() int {
 }
 
 func (m *Model) fixedRows() int {
-	// Header(1) + Divider(1) + Toolbar(1) + Spacer(1) +
-	// WT Header(1) + WT Borders(2) + [Mid Spacer(1)] +
-	// Act Header(1) + Act Borders(2) + Footer(1)
 	if m.height <= 15 {
 		return 11
 	}
@@ -715,14 +512,14 @@ func (m *Model) scrollBy(step int) {
 }
 
 func (m *Model) commitButtonText() string {
-	if m.activeAction() == "commit" {
+	if m.busy == "commit" {
 		return spinnerFrames[m.spinnerIdx] + " Committing"
 	}
 	return "Commit"
 }
 
 func (m *Model) pushButtonText() string {
-	if m.activeAction() == "push" {
+	if m.busy == "push" {
 		return spinnerFrames[m.spinnerIdx] + " Pushing"
 	}
 	return "Push"
@@ -750,8 +547,8 @@ func (m *Model) toolbarBounds() toolbarLayout {
 	pad := m.padX()
 	cw := m.contentWidth()
 
-	commitBtn := renderButton(m.commitButtonText(), m.canCommit() || m.activeAction() == "commit")
-	pushBtn := renderButton(m.pushButtonText(), m.canPush() || m.activeAction() == "push")
+	commitBtn := renderButton(m.commitButtonText(), m.canCommit() || m.busy == "commit")
+	pushBtn := renderButton(m.pushButtonText(), m.canPush() || m.busy == "push")
 	langBtn := styleLangPill.Render(m.langPillText())
 
 	commitW := lipgloss.Width(commitBtn)
@@ -789,7 +586,7 @@ func (m *Model) View() string {
 	}
 
 	cw := m.contentWidth()
-	innerW := max(4, cw-4) // 2 border cols + 2 inner padding cols
+	innerW := max(4, cw-4)
 	pad := strings.Repeat(" ", m.padX())
 
 	var rows []string
@@ -812,7 +609,7 @@ func (m *Model) View() string {
 	wtMeta := styleMuted.Render(m.fileCount())
 	rows = append(rows, pad+spreadLine(wtTitle, wtMeta, cw))
 
-	// Working Tree card (with optional 1-col scrollbar)
+	// Working Tree card
 	wtLines := m.statusLines(innerW)
 	wtBox := renderCard(wtLines, cw, m.fileRows(), colorBorder)
 	for _, line := range strings.Split(wtBox, "\n") {
@@ -868,58 +665,46 @@ func (m *Model) renderHeader(width int) string {
 }
 
 func (m *Model) renderActivityBadge() string {
-	var parts []string
-	if m.isBusy() {
-		if m.activeActor() == state.ActorAgent {
-			parts = append(parts, styleAgentBadge.Render("AGENT"))
-		}
+	if m.busy != "" {
 		label := "Running"
-		switch m.activeAction() {
+		switch m.busy {
 		case "commit":
 			label = "Committing"
 		case "push":
 			label = "Pushing"
 		}
-		parts = append(parts, styleRunning.Render(spinnerFrames[m.spinnerIdx]+" "+label))
-		return strings.Join(parts, " ")
+		return styleRunning.Render(spinnerFrames[m.spinnerIdx] + " " + label)
 	}
-
-	ev := m.latestEvent()
-	if ev == nil {
+	if m.result == nil {
 		return styleMuted.Render("Ready")
 	}
 
+	var parts []string
 	switch {
-	case ev.Failed && ev.Committed:
+	case m.result.failed && m.result.Committed:
 		parts = append(parts, styleSuccess.Render("✓ Committed"), styleError.Render("✗ Push failed"))
-	case ev.Failed:
+	case m.result.failed:
 		parts = append(parts, styleError.Render("✗ Failed"))
-	case ev.Pushed:
+	case m.result.Pushed:
 		parts = append(parts, styleSuccess.Render("✓ Pushed"))
-	case ev.Amended:
-		parts = append(parts, styleSuccess.Render("✓ Amended"))
 	default:
 		parts = append(parts, styleSuccess.Render("✓ Committed"))
 	}
-
-	if ev.Actor == state.ActorAgent {
-		parts = append(parts, styleAgentBadge.Render("AGENT"))
-	} else if ev.Model != "" {
-		model := strings.Join(strings.Fields(cleanPanelText(ev.Model)), " ")
+	if m.result.Model != "" {
+		model := strings.Join(strings.Fields(cleanPanelText(m.result.Model)), " ")
 		parts = append(parts, styleModelBadge.Render(model))
 	}
 	return strings.Join(parts, " ")
 }
 
 func (m *Model) activityBorderColor() lipgloss.AdaptiveColor {
-	if m.isBusy() {
+	if m.busy != "" {
 		return colorAccent
 	}
-	ev := m.latestEvent()
-	if ev == nil {
+	if m.result == nil {
 		return colorBorder
 	}
-	if ev.Failed {
+	if m.result.failed {
 		return colorError
 	}
 	return colorSuccess
@@ -976,7 +761,7 @@ func (m *Model) statusLines(width int) []string {
 		showBar := total > viewH && width > 4
 		textW := width
 		if showBar {
-			textW = width - 2 // 1 space + 1 scrollbar column
+			textW = width - 2
 		}
 
 		thumbStart, thumbEnd := scrollbarThumb(m.offset, viewH, total)
@@ -1036,24 +821,19 @@ func (m *Model) fileCount() string {
 }
 
 func (m *Model) activityLines(width int) []string {
-	if m.isBusy() {
-		phase := m.activePhase()
+	if m.busy != "" {
+		phase := m.phase
 		if phase == "" {
-			if m.activeAction() == "push" {
+			if m.busy == "push" {
 				phase = "Pushing…"
 			} else {
 				phase = "Committing…"
 			}
 		}
-		prefix := ""
-		if m.activeActor() == state.ActorAgent {
-			prefix = "Agent: "
-		}
-		return []string{styleRunning.Render(spinnerFrames[m.spinnerIdx]) + " " + styleText.Render(prefix+phase)}
+		return []string{styleRunning.Render(spinnerFrames[m.spinnerIdx]) + " " + styleText.Render(phase)}
 	}
 
-	ev := m.latestEvent()
-	if ev == nil {
+	if m.result == nil {
 		var lines []string
 		if m.head.Hash != "" {
 			headLine := styleMuted.Render("HEAD "+m.head.Hash+" ") + styleText.Render(cleanPanelText(m.head.Subject))
@@ -1069,43 +849,33 @@ func (m *Model) activityLines(width int) []string {
 	limit := m.outputRows()
 	var rows []string
 
-	if !ev.Failed {
-		if ev.UsedFallback && limit > 2 {
+	if !m.result.failed {
+		if m.result.UsedFallback && limit > 2 {
 			rows = append(rows, styleWarning.Render("Fallback provider used"))
 		}
-		if ev.Subject != "" {
+		if m.result.Subject != "" {
 			hashPrefix := ""
-			if ev.Hash != "" {
-				hashPrefix = styleSuccess.Render(ev.Hash) + " "
+			if m.result.Hash != "" {
+				hashPrefix = styleSuccess.Render(m.result.Hash) + " "
 			}
-			subj := cleanPanelText(ev.Subject)
-			rows = append(rows, ansi.Truncate(hashPrefix+styleBoldText.Render(subj), width, "…"))
+			rows = append(rows, ansi.Truncate(hashPrefix+styleBoldText.Render(cleanPanelText(m.result.Subject)), width, "…"))
 		}
 		var detail []string
-		if ev.Pushed {
-			if ev.Upstream != "" {
-				detail = append(detail, "pushed -> "+ev.Upstream)
+		if m.result.Pushed {
+			if m.result.Upstream != "" {
+				detail = append(detail, "pushed -> "+m.result.Upstream)
 			} else {
 				detail = append(detail, "pushed")
 			}
-		} else if ev.Amended {
-			if ev.Branch != "" {
-				detail = append(detail, "amended on "+ev.Branch)
-			} else {
-				detail = append(detail, "amended")
-			}
-		} else if ev.Committed {
-			if ev.Branch != "" {
-				detail = append(detail, "committed on "+ev.Branch)
+		} else if m.result.Committed {
+			if m.result.Branch != "" {
+				detail = append(detail, "committed on "+m.result.Branch)
 			} else {
 				detail = append(detail, "committed")
 			}
 		}
-		if ev.Language != "" && ev.Actor != state.ActorAgent {
-			detail = append(detail, llm.LanguageLabel(ev.Language))
-		}
-		if !ev.FinishedAt.IsZero() {
-			detail = append(detail, relativeTime(ev.FinishedAt))
+		if m.result.Language != "" {
+			detail = append(detail, llm.LanguageLabel(m.result.Language))
 		}
 		if len(detail) > 0 {
 			rows = append(rows, ansi.Truncate(styleMuted.Render(strings.Join(detail, " · ")), width, "…"))
@@ -1116,14 +886,10 @@ func (m *Model) activityLines(width int) []string {
 		return rows
 	}
 
-	// Failed event: surface the primary error clearly plus any commit context.
-	if ev.Committed && ev.Subject != "" && limit > 1 {
-		rows = append(rows, ansi.Truncate(styleSuccess.Render("✓ "+ev.Hash)+" "+styleText.Render(cleanPanelText(ev.Subject)), width, "…"))
+	if m.result.Committed && m.result.Subject != "" && limit > 1 {
+		rows = append(rows, ansi.Truncate(styleSuccess.Render("✓ "+m.result.Hash)+" "+styleText.Render(cleanPanelText(m.result.Subject)), width, "…"))
 	}
-	errText := strings.TrimSpace(ev.Error)
-	if errText == "" {
-		errText = strings.TrimSpace(ev.Output)
-	}
+	errText := strings.TrimSpace(m.result.errText)
 	if errText == "" {
 		errText = "Action failed"
 	}
@@ -1151,22 +917,6 @@ func (m *Model) activityLines(width int) []string {
 		rows = append(rows, styleError.Render("Action failed"))
 	}
 	return rows
-}
-
-func relativeTime(t time.Time) string {
-	d := time.Since(t)
-	switch {
-	case d < 10*time.Second:
-		return "just now"
-	case d < time.Minute:
-		return fmt.Sprintf("%ds ago", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	}
 }
 
 func renderCard(lines []string, totalWidth, innerHeight int, borderColor lipgloss.AdaptiveColor) string {
