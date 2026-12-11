@@ -54,6 +54,7 @@ type ActionEvent struct {
 	Model        string    `json:"model,omitempty"`
 	Language     string    `json:"language,omitempty"`
 	Committed    bool      `json:"committed"`
+	Amended      bool      `json:"amended,omitempty"`
 	Pushed       bool      `json:"pushed"`
 	UsedFallback bool      `json:"used_fallback,omitempty"`
 	Failed       bool      `json:"failed"`

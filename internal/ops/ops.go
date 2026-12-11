@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,17 +19,19 @@ import (
 )
 
 type Options struct {
-	Dir         string
-	Action      string // "commit" or "push"
-	Actor       string // "agent" or "manual"
-	Message     string // If set, skips LLM generation completely
-	Paths       []string
-	StagedOnly  bool
-	SetUpstream bool
-	Language    string
-	Stdin       io.Reader
-	HTTPClient  *http.Client
-	OnPhase     func(string)
+	Dir          string
+	Action       string // "commit" or "push"
+	Actor        string // "agent" or "manual"
+	Message      string // If set, skips LLM generation completely
+	Paths        []string
+	StagedOnly   bool
+	Amend        bool
+	AllowSecrets bool
+	SetUpstream  bool
+	Language     string
+	Stdin        io.Reader
+	HTTPClient   *http.Client
+	OnPhase      func(string)
 }
 
 type Outcome struct {
@@ -43,6 +46,7 @@ type Outcome struct {
 	Model        string
 	Language     string
 	Committed    bool
+	Amended      bool
 	Pushed       bool
 	UsedFallback bool
 	AheadAfter   int
@@ -50,6 +54,22 @@ type Outcome struct {
 	Output       string
 	Event        state.ActionEvent
 }
+
+// DiagnosticError carries real git/hook stderr output alongside the underlying exit error
+// so MCP, CLI, and TUI all surface actionable diagnostics instead of bare "exit status 1".
+type DiagnosticError struct {
+	Err    error
+	Output string
+}
+
+func (e *DiagnosticError) Error() string {
+	if strings.TrimSpace(e.Output) != "" {
+		return strings.TrimSpace(e.Output)
+	}
+	return e.Err.Error()
+}
+
+func (e *DiagnosticError) Unwrap() error { return e.Err }
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -77,7 +97,7 @@ func Run(ctx context.Context, st *state.Store, opts Options) (Outcome, error) {
 	}
 	actor := opts.Actor
 	if actor == "" {
-		if strings.TrimSpace(opts.Message) != "" {
+		if strings.TrimSpace(opts.Message) != "" || opts.Amend {
 			actor = state.ActorAgent
 		} else {
 			actor = state.ActorManual
@@ -125,6 +145,13 @@ func Run(ctx context.Context, st *state.Store, opts Options) (Outcome, error) {
 	runErr := executePipeline(ctx, st, root, opts, &out, &buf, emit)
 	out.Output = buf.String()
 
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && strings.TrimSpace(out.Output) != "" {
+			runErr = &DiagnosticError{Err: runErr, Output: strings.TrimSpace(out.Output)}
+		}
+	}
+
 	if snap, err := gitx.Status(ctx, root); err == nil {
 		if snap.Branch != "" {
 			out.Branch = snap.Branch
@@ -147,6 +174,7 @@ func Run(ctx context.Context, st *state.Store, opts Options) (Outcome, error) {
 		Model:        out.Model,
 		Language:     out.Language,
 		Committed:    out.Committed,
+		Amended:      out.Amended,
 		Pushed:       out.Pushed,
 		UsedFallback: out.UsedFallback,
 		Failed:       runErr != nil,
@@ -183,6 +211,56 @@ func executePipeline(
 		return err
 	}
 
+	if hasStaged && !opts.AllowSecrets {
+		blocked, err := gitx.CheckStagedSafety(ctx, root, gitx.DefaultMaxFileBytes)
+		if err != nil {
+			return err
+		}
+		if len(blocked) > 0 {
+			if !opts.StagedOnly {
+				paths := make([]string, len(blocked))
+				for i, b := range blocked {
+					paths[i] = b.Path
+				}
+				_ = gitx.Unstage(ctx, root, paths)
+			}
+			var msg strings.Builder
+			msg.WriteString("blocked commit — sensitive or oversized files detected:\n")
+			for _, b := range blocked {
+				fmt.Fprintf(&msg, "  - %s (%s)\n", b.Path, b.Reason)
+			}
+			msg.WriteString("pass --allow-secrets (or --force) to override")
+			return errors.New(msg.String())
+		}
+	}
+
+	message := strings.TrimSpace(opts.Message)
+
+	if opts.Amend {
+		if !hasStaged && message == "" {
+			return errors.New("nothing to amend (no staged changes and no -m message)")
+		}
+		emit("Amending commit…")
+		ci, err := gitx.Commit(ctx, root, message, true, opts.Stdin, buf, buf)
+		if err != nil {
+			return err
+		}
+		out.Committed = true
+		out.Amended = true
+		out.Hash = ci.Hash
+		out.Subject = ci.Subject
+		if opts.Action == "push" {
+			emit("Pushing to remote…")
+			upstream, err := gitx.Push(ctx, root, opts.SetUpstream, opts.Stdin, buf, buf)
+			if err != nil {
+				return err
+			}
+			out.Pushed = true
+			out.Upstream = upstream
+		}
+		return nil
+	}
+
 	if !hasStaged {
 		if opts.Action == "push" {
 			emit("Pushing to remote…")
@@ -201,7 +279,6 @@ func executePipeline(
 		return errors.New("nothing to commit (working tree clean)")
 	}
 
-	message := strings.TrimSpace(opts.Message)
 	if message == "" {
 		diff, err := gitx.StagedDiff(ctx, root, buf)
 		if err != nil {
@@ -237,7 +314,7 @@ func executePipeline(
 	}
 
 	emit("Committing changes…")
-	ci, err := gitx.Commit(ctx, root, message, opts.Stdin, buf, buf)
+	ci, err := gitx.Commit(ctx, root, message, false, opts.Stdin, buf, buf)
 	if err != nil {
 		return err
 	}
@@ -296,18 +373,14 @@ func (o Outcome) OneLine() string {
 	}
 
 	switch {
-	case o.Pushed && o.Committed:
-		target := ""
-		if o.Upstream != "" {
-			target = " -> " + o.Upstream
-		}
-		return fmt.Sprintf("%s pushed%s%s%s · %s", prefix, hash, target, subject, suffix)
 	case o.Pushed:
 		target := ""
 		if o.Upstream != "" {
 			target = " -> " + o.Upstream
 		}
-		return fmt.Sprintf("%s pushed%s%s · %s", prefix, hash, target, suffix)
+		return fmt.Sprintf("%s pushed%s%s%s · %s", prefix, hash, target, subject, suffix)
+	case o.Amended:
+		return fmt.Sprintf("%s amended%s%s · %s", prefix, hash, subject, suffix)
 	case o.Committed:
 		return fmt.Sprintf("%s committed%s%s · %s", prefix, hash, subject, suffix)
 	default:

@@ -172,3 +172,91 @@ func TestManualCommitUsesSavedRepoLanguage(t *testing.T) {
 		t.Fatalf("expected repo language and history in prompt, got:\n%s", gotSystemPrompt)
 	}
 }
+
+func TestAmendSafetyGuardrailAndHookDiagnostics(t *testing.T) {
+	repo, _ := setupRepoWithRemote(t)
+	shipHome := t.TempDir()
+	t.Setenv("SHIP_HOME", shipHome)
+	st, err := state.Open(shipHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Secret guardrail blocks .env and unstages it automatically
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("API_KEY=secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), st, Options{
+		Dir:     repo,
+		Action:  "commit",
+		Actor:   state.ActorAgent,
+		Message: "chore: oops",
+	})
+	if err == nil || !strings.Contains(err.Error(), ".env") || !strings.Contains(err.Error(), "--allow-secrets") {
+		t.Fatalf("expected secret guardrail error, got: %v", err)
+	}
+	staged, err := gitx.HasStagedChanges(context.Background(), repo)
+	if err != nil || staged {
+		t.Fatalf("expected blocked .env to be unstaged, staged=%v err=%v", staged, err)
+	}
+	_ = os.Remove(filepath.Join(repo, ".env"))
+
+	// 2. Amend with --no-edit adds a file while keeping original subject
+	if err := os.WriteFile(filepath.Join(repo, "extra.txt"), []byte("more\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	amendOut, err := Run(context.Background(), st, Options{
+		Dir:    repo,
+		Action: "commit",
+		Actor:  state.ActorAgent,
+		Amend:  true,
+	})
+	if err != nil {
+		t.Fatalf("amend --no-edit failed: %v", err)
+	}
+	if !amendOut.Amended || amendOut.Subject != "feat: initial commit" || !strings.Contains(amendOut.OneLine(), "amended") {
+		t.Fatalf("unexpected amend outcome: %+v (%q)", amendOut, amendOut.OneLine())
+	}
+
+	// 3. Amend message-only with multi-line body
+	rewordOut, err := Run(context.Background(), st, Options{
+		Dir:     repo,
+		Action:  "commit",
+		Actor:   state.ActorAgent,
+		Amend:   true,
+		Message: "feat: reworded subject\n\nDetailed commit body explaining why.",
+	})
+	if err != nil {
+		t.Fatalf("amend message failed: %v", err)
+	}
+	if rewordOut.Subject != "feat: reworded subject" {
+		t.Fatalf("expected reworded subject, got %q", rewordOut.Subject)
+	}
+	fullLog := runGit(t, repo, "log", "-1", "--format=%B")
+	if !strings.Contains(fullLog, "Detailed commit body explaining why.") {
+		t.Fatalf("expected commit body in git log, got %q", fullLog)
+	}
+
+	// 4. Pre-commit hook stderr is preserved in DiagnosticError and state.json
+	hooksDir := filepath.Join(repo, ".git", "hooks")
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho 'eslint: unused variable foo' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("trigger hook\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), st, Options{
+		Dir:     repo,
+		Action:  "commit",
+		Actor:   state.ActorAgent,
+		Message: "test: hook failure",
+	})
+	if err == nil || !strings.Contains(err.Error(), "eslint: unused variable foo") {
+		t.Fatalf("expected hook diagnostic in error, got: %v", err)
+	}
+	snap, err := st.RepoSnapshot(repo)
+	if err != nil || len(snap.History) == 0 || !strings.Contains(snap.History[0].Error, "eslint: unused variable foo") {
+		t.Fatalf("expected hook diagnostic in state history, got: %+v", snap)
+	}
+}

@@ -18,7 +18,7 @@ import (
 const (
 	protocolVersion = "2024-11-05"
 	serverName      = "ship"
-	serverVersion   = "0.1.0"
+	serverVersion   = "0.2.0"
 )
 
 type rpcRequest struct {
@@ -138,7 +138,7 @@ func listTools() []toolDef {
 		},
 		{
 			Name:        "ship_diff",
-			Description: "Return a budget-capped Git diff of working-tree or staged changes.",
+			Description: "Return a budget-capped Git diff (or --stat summary) of working-tree or staged changes.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -150,6 +150,10 @@ func listTools() []toolDef {
 						"type":        "boolean",
 						"description": "Show staged diff (--cached) instead of unstaged changes.",
 					},
+					"stat": map[string]any{
+						"type":        "boolean",
+						"description": "Return compact --stat overview only.",
+					},
 					"paths": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
@@ -160,7 +164,7 @@ func listTools() []toolDef {
 		},
 		{
 			Name:        "ship_commit",
-			Description: "Stage and commit changes, updating any open ship TUI in real time. Choose the commit message format and language yourself based on recent git history and conversation context, and pass it in `message`.",
+			Description: "Stage and commit (or amend) changes, updating any open ship TUI in real time. Automatically blocks accidental secret or oversized (>10MB) files unless allow_secrets is true.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -170,7 +174,15 @@ func listTools() []toolDef {
 					},
 					"message": map[string]any{
 						"type":        "string",
-						"description": "Commit message chosen by the agent matching repo history convention or conversation language. Omit only to invoke the configured fallback LLM.",
+						"description": "Commit subject chosen by the agent matching repo history convention or conversation language. Omit when amending with --no-edit.",
+					},
+					"body": map[string]any{
+						"type":        "string",
+						"description": "Optional commit message body appended after a blank line.",
+					},
+					"amend": map[string]any{
+						"type":        "boolean",
+						"description": "Amend the previous commit (uses --no-edit when message is omitted).",
 					},
 					"paths": map[string]any{
 						"type":        "array",
@@ -181,6 +193,10 @@ func listTools() []toolDef {
 						"type":        "boolean",
 						"description": "Commit only already-staged changes without staging additional files.",
 					},
+					"allow_secrets": map[string]any{
+						"type":        "boolean",
+						"description": "Override the secret/oversized-file safety check.",
+					},
 					"lang": map[string]any{
 						"type":        "string",
 						"description": "Optional language override if message is omitted.",
@@ -190,7 +206,7 @@ func listTools() []toolDef {
 		},
 		{
 			Name:        "ship_push",
-			Description: "Stage, commit (if dirty), and push to remote, updating any open ship TUI in real time. Choose the commit message format and language yourself from recent git history and conversation context.",
+			Description: "Stage, commit (if dirty), and push to remote, updating any open ship TUI in real time. Automatically blocks accidental secret or oversized files unless allow_secrets is true.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -200,7 +216,15 @@ func listTools() []toolDef {
 					},
 					"message": map[string]any{
 						"type":        "string",
-						"description": "Commit message chosen by the agent (used if there are changes to commit).",
+						"description": "Commit subject chosen by the agent (used if there are changes to commit).",
+					},
+					"body": map[string]any{
+						"type":        "string",
+						"description": "Optional commit message body appended after a blank line.",
+					},
+					"amend": map[string]any{
+						"type":        "boolean",
+						"description": "Amend the previous commit before pushing.",
 					},
 					"paths": map[string]any{
 						"type":        "array",
@@ -215,6 +239,10 @@ func listTools() []toolDef {
 						"type":        "boolean",
 						"description": "Set upstream automatically (-u) if the branch has no tracking upstream.",
 					},
+					"allow_secrets": map[string]any{
+						"type":        "boolean",
+						"description": "Override the secret/oversized-file safety check.",
+					},
 					"lang": map[string]any{
 						"type":        "string",
 						"description": "Optional language override if message is omitted.",
@@ -224,7 +252,7 @@ func listTools() []toolDef {
 		},
 		{
 			Name:        "ship_open",
-			Description: "Idempotently open the live ship TUI HUD in a Rex side pane beside the current pane.",
+			Description: "Idempotently open the live ship TUI HUD in a Rex side pane. Automatically stacks below an existing pace pane when direction is omitted.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -234,7 +262,7 @@ func listTools() []toolDef {
 					},
 					"ratio": map[string]any{
 						"type":        "integer",
-						"description": "Pane size percentage (15-80, default 30).",
+						"description": "Pane size percentage (15-80).",
 					},
 				},
 			},
@@ -275,6 +303,18 @@ func handleToolCall(ctx context.Context, st *state.Store, id json.RawMessage, ra
 	}
 }
 
+func combineMessage(subject, body string) string {
+	s := strings.TrimSpace(subject)
+	b := strings.TrimSpace(body)
+	if s != "" && b != "" {
+		return s + "\n\n" + b
+	}
+	if s != "" {
+		return s
+	}
+	return b
+}
+
 func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs json.RawMessage) (string, error) {
 	switch name {
 	case "ship_status":
@@ -296,6 +336,7 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 		var args struct {
 			Dir    string   `json:"dir"`
 			Staged bool     `json:"staged"`
+			Stat   bool     `json:"stat"`
 			Paths  []string `json:"paths"`
 		}
 		_ = json.Unmarshal(rawArgs, &args)
@@ -304,7 +345,12 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 			return "", err
 		}
 		var errBuf bytes.Buffer
-		diff, err := gitx.Diff(ctx, root, args.Staged, args.Paths, &errBuf)
+		var diff string
+		if args.Stat {
+			diff, err = gitx.DiffStat(ctx, root, args.Staged, args.Paths, &errBuf)
+		} else {
+			diff, err = gitx.Diff(ctx, root, args.Staged, args.Paths, &errBuf)
+		}
 		if err != nil {
 			if msg := strings.TrimSpace(errBuf.String()); msg != "" {
 				return "", fmt.Errorf("%s", msg)
@@ -318,11 +364,14 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 
 	case "ship_commit":
 		var args struct {
-			Dir        string   `json:"dir"`
-			Message    string   `json:"message"`
-			Paths      []string `json:"paths"`
-			StagedOnly bool     `json:"staged_only"`
-			Lang       string   `json:"lang"`
+			Dir          string   `json:"dir"`
+			Message      string   `json:"message"`
+			Body         string   `json:"body"`
+			Amend        bool     `json:"amend"`
+			Paths        []string `json:"paths"`
+			StagedOnly   bool     `json:"staged_only"`
+			AllowSecrets bool     `json:"allow_secrets"`
+			Lang         string   `json:"lang"`
 		}
 		if len(rawArgs) > 0 {
 			if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -330,13 +379,15 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 			}
 		}
 		out, err := ops.Run(ctx, st, ops.Options{
-			Dir:        args.Dir,
-			Action:     "commit",
-			Actor:      state.ActorAgent,
-			Message:    args.Message,
-			Paths:      args.Paths,
-			StagedOnly: args.StagedOnly,
-			Language:   args.Lang,
+			Dir:          args.Dir,
+			Action:       "commit",
+			Actor:        state.ActorAgent,
+			Message:      combineMessage(args.Message, args.Body),
+			Amend:        args.Amend,
+			Paths:        args.Paths,
+			StagedOnly:   args.StagedOnly,
+			AllowSecrets: args.AllowSecrets,
+			Language:     args.Lang,
 		})
 		if err != nil {
 			return "", err
@@ -345,12 +396,15 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 
 	case "ship_push":
 		var args struct {
-			Dir         string   `json:"dir"`
-			Message     string   `json:"message"`
-			Paths       []string `json:"paths"`
-			StagedOnly  bool     `json:"staged_only"`
-			SetUpstream bool     `json:"set_upstream"`
-			Lang        string   `json:"lang"`
+			Dir          string   `json:"dir"`
+			Message      string   `json:"message"`
+			Body         string   `json:"body"`
+			Amend        bool     `json:"amend"`
+			Paths        []string `json:"paths"`
+			StagedOnly   bool     `json:"staged_only"`
+			SetUpstream  bool     `json:"set_upstream"`
+			AllowSecrets bool     `json:"allow_secrets"`
+			Lang         string   `json:"lang"`
 		}
 		if len(rawArgs) > 0 {
 			if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -358,14 +412,16 @@ func dispatchTool(ctx context.Context, st *state.Store, name string, rawArgs jso
 			}
 		}
 		out, err := ops.Run(ctx, st, ops.Options{
-			Dir:         args.Dir,
-			Action:      "push",
-			Actor:       state.ActorAgent,
-			Message:     args.Message,
-			Paths:       args.Paths,
-			StagedOnly:  args.StagedOnly,
-			SetUpstream: args.SetUpstream,
-			Language:    args.Lang,
+			Dir:          args.Dir,
+			Action:       "push",
+			Actor:        state.ActorAgent,
+			Message:      combineMessage(args.Message, args.Body),
+			Amend:        args.Amend,
+			Paths:        args.Paths,
+			StagedOnly:   args.StagedOnly,
+			SetUpstream:  args.SetUpstream,
+			AllowSecrets: args.AllowSecrets,
+			Language:     args.Lang,
 		})
 		if err != nil {
 			return "", err

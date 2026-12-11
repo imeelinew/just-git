@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -17,7 +18,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const statusSGR = `\x1b\[[0-9;]*m`
+const (
+	statusSGR           = `\x1b\[[0-9;]*m`
+	DefaultMaxFileBytes = 10 * 1024 * 1024 // 10 MiB
+)
 
 var (
 	shortStatusPrefix = regexp.MustCompile(`^(?:(?:` + statusSGR + `)*[ A-Za-z?!]){2}(?:` + statusSGR + `)* `)
@@ -40,10 +44,10 @@ type FileEntry struct {
 
 type StatusSnapshot struct {
 	Branch       string      `json:"branch"`
-	Upstream     string      `json:"upstream,omitempty"`
+	Upstream     string      `json:"upstream"`
 	UpstreamGone bool        `json:"upstream_gone,omitempty"`
-	Ahead        int         `json:"ahead,omitempty"`
-	Behind       int         `json:"behind,omitempty"`
+	Ahead        int         `json:"ahead"`
+	Behind       int         `json:"behind"`
 	Files        []FileEntry `json:"files"`
 }
 
@@ -58,6 +62,11 @@ type RepoContext struct {
 	Name   string         `json:"name"`
 	Status StatusSnapshot `json:"status"`
 	Recent []CommitInfo   `json:"recent_commits"`
+}
+
+type BlockedFile struct {
+	Path   string
+	Reason string
 }
 
 // Run executes git with core.quotePath=false so UTF-8 filenames stay readable.
@@ -137,7 +146,7 @@ func Status(ctx context.Context, dir string) (StatusSnapshot, error) {
 		return StatusSnapshot{}, err
 	}
 
-	snap := StatusSnapshot{}
+	snap := StatusSnapshot{Files: []FileEntry{}}
 	raw := strings.TrimSuffix(out.String(), "\n")
 	if raw == "" {
 		return snap, nil
@@ -147,14 +156,11 @@ func Status(ctx context.Context, dir string) (StatusSnapshot, error) {
 		parseBranchHeader(ansi.Strip(lines[0]), &snap)
 		lines = lines[1:]
 	}
-	if len(lines) > 0 {
-		snap.Files = make([]FileEntry, 0, len(lines))
-		for _, line := range lines {
-			if strings.TrimSpace(ansi.Strip(line)) == "" {
-				continue
-			}
-			snap.Files = append(snap.Files, parseFileLine(line))
+	for _, line := range lines {
+		if strings.TrimSpace(ansi.Strip(line)) == "" {
+			continue
 		}
+		snap.Files = append(snap.Files, parseFileLine(line))
 	}
 	return snap, nil
 }
@@ -241,7 +247,7 @@ func cleanText(s string) string {
 	}, ansi.Strip(s))
 }
 
-// RecentCommits returns up to limit recent commits. Empty on an unborn branch.
+// RecentCommits returns up to limit recent commits. Empty slice on an unborn branch.
 func RecentCommits(ctx context.Context, dir string, limit int) ([]CommitInfo, error) {
 	if limit <= 0 {
 		limit = 8
@@ -253,14 +259,13 @@ func RecentCommits(ctx context.Context, dir string, limit int) ([]CommitInfo, er
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
-			// Unborn branch / no commits yet.
-			return nil, nil
+			return []CommitInfo{}, nil
 		}
 		return nil, err
 	}
 	raw := strings.TrimSpace(out.String())
 	if raw == "" {
-		return nil, nil
+		return []CommitInfo{}, nil
 	}
 	lines := strings.Split(raw, "\n")
 	commits := make([]CommitInfo, 0, len(lines))
@@ -303,6 +308,9 @@ func Inspect(ctx context.Context, dir string, logLimit int) (RepoContext, error)
 	if err != nil {
 		return RepoContext{}, err
 	}
+	if recent == nil {
+		recent = []CommitInfo{}
+	}
 	return RepoContext{
 		Root:   root,
 		Name:   filepath.Base(root),
@@ -323,6 +331,117 @@ func Stage(ctx context.Context, dir string, paths []string, stagedOnly bool, std
 	return Run(ctx, dir, stdin, stdout, stderr, "add", "-A")
 }
 
+// Unstage removes the specified paths from the git index cleanly (including unborn branches).
+func Unstage(ctx context.Context, dir string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	args := append([]string{"reset", "-q", "HEAD", "--"}, paths...)
+	if err := Run(ctx, dir, nil, io.Discard, io.Discard, args...); err == nil {
+		return nil
+	}
+	rmArgs := append([]string{"rm", "--cached", "-q", "--"}, paths...)
+	return Run(ctx, dir, nil, io.Discard, io.Discard, rmArgs...)
+}
+
+// CheckStagedSafety scans staged non-deleted files for common secret filenames or oversized blobs.
+func CheckStagedSafety(ctx context.Context, dir string, maxBytes int64) ([]BlockedFile, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxFileBytes
+	}
+	var out bytes.Buffer
+	if err := Run(ctx, dir, nil, &out, io.Discard, "--no-optional-locks", "diff", "--cached", "--name-status", "-z"); err != nil {
+		return nil, err
+	}
+	raw := out.Bytes()
+	if len(raw) == 0 {
+		return nil, nil
+	}
+
+	tokens := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
+	var blocked []BlockedFile
+	for i := 0; i < len(tokens); {
+		status := string(tokens[i])
+		i++
+		if status == "" || i >= len(tokens) {
+			break
+		}
+		var filePath string
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			// Rename/Copy has two paths: old, new. Check destination path.
+			if i+1 >= len(tokens) {
+				break
+			}
+			filePath = string(tokens[i+1])
+			i += 2
+		} else {
+			filePath = string(tokens[i])
+			i++
+		}
+		if status == "D" {
+			// Deleting an accidentally committed secret or large file is always allowed.
+			continue
+		}
+		if reason := matchSensitiveFilename(filePath); reason != "" {
+			blocked = append(blocked, BlockedFile{Path: filePath, Reason: reason})
+			continue
+		}
+		if size, ok := stagedFileSize(ctx, dir, filePath); ok && size > maxBytes {
+			blocked = append(blocked, BlockedFile{
+				Path:   filePath,
+				Reason: fmt.Sprintf("file size %.1fMB exceeds %.0fMB limit", float64(size)/(1024*1024), float64(maxBytes)/(1024*1024)),
+			})
+		}
+	}
+	return blocked, nil
+}
+
+func stagedFileSize(ctx context.Context, dir, relPath string) (int64, bool) {
+	if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(relPath))); err == nil && !info.IsDir() {
+		return info.Size(), true
+	}
+	var out bytes.Buffer
+	if err := Run(ctx, dir, nil, &out, io.Discard, "--no-optional-locks", "cat-file", "-s", ":"+relPath); err == nil {
+		if n, err := strconv.ParseInt(strings.TrimSpace(out.String()), 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func matchSensitiveFilename(relPath string) string {
+	base := strings.ToLower(path.Base(relPath))
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	// Explicit safe templates
+	switch base {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults":
+		return ""
+	}
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return "sensitive env file"
+	}
+	if strings.HasSuffix(base, ".pub") {
+		return ""
+	}
+	switch base {
+	case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+		".npmrc", ".netrc", ".pypirc",
+		"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "master.key":
+		return "sensitive credentials/key file"
+	}
+	if strings.HasPrefix(base, "id_rsa.") || strings.HasPrefix(base, "id_ed25519.") || strings.HasPrefix(base, "service-account") && strings.HasSuffix(base, ".json") {
+		return "sensitive key/credential file"
+	}
+	ext := path.Ext(base)
+	switch ext {
+	case ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore":
+		return "sensitive private key/certificate (" + ext + ")"
+	}
+	return ""
+}
+
 // HasStagedChanges reports whether the git index has staged changes ready to commit.
 func HasStagedChanges(ctx context.Context, dir string) (bool, error) {
 	err := Run(ctx, dir, nil, io.Discard, io.Discard, "--no-optional-locks", "diff", "--cached", "--quiet")
@@ -336,13 +455,24 @@ func HasStagedChanges(ctx context.Context, dir string) (bool, error) {
 	return false, err
 }
 
-// Commit creates a git commit with the provided message and returns the new HEAD commit info.
-func Commit(ctx context.Context, dir, message string, stdin io.Reader, stdout, stderr io.Writer) (CommitInfo, error) {
+// Commit creates or amends a git commit and returns the resulting HEAD commit info.
+func Commit(ctx context.Context, dir, message string, amend bool, stdin io.Reader, stdout, stderr io.Writer) (CommitInfo, error) {
 	msg := strings.TrimSpace(message)
-	if msg == "" {
-		return CommitInfo{}, errors.New("commit message cannot be empty")
+	args := []string{"commit"}
+	if amend {
+		args = append(args, "--amend")
+		if msg == "" {
+			args = append(args, "--no-edit")
+		} else {
+			args = append(args, "-m", msg)
+		}
+	} else {
+		if msg == "" {
+			return CommitInfo{}, errors.New("commit message cannot be empty")
+		}
+		args = append(args, "-m", msg)
 	}
-	if err := Run(ctx, dir, stdin, stdout, stderr, "commit", "-m", msg); err != nil {
+	if err := Run(ctx, dir, stdin, stdout, stderr, args...); err != nil {
 		return CommitInfo{}, err
 	}
 	head, err := HeadCommit(ctx, dir)

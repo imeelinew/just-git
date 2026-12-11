@@ -838,6 +838,8 @@ func (m *Model) renderActivityBadge() string {
 		parts = append(parts, styleError.Render("✗ Failed"))
 	case ev.Pushed:
 		parts = append(parts, styleSuccess.Render("✓ Pushed"))
+	case ev.Amended:
+		parts = append(parts, styleSuccess.Render("✓ Amended"))
 	default:
 		parts = append(parts, styleSuccess.Render("✓ Committed"))
 	}
@@ -1027,6 +1029,12 @@ func (m *Model) activityLines(width int) []string {
 				detail = append(detail, "pushed -> "+ev.Upstream)
 			} else {
 				detail = append(detail, "pushed")
+			}
+		} else if ev.Amended {
+			if ev.Branch != "" {
+				detail = append(detail, "amended on "+ev.Branch)
+			} else {
+				detail = append(detail, "amended")
 			}
 		} else if ev.Committed {
 			if ev.Branch != "" {

@@ -41,6 +41,23 @@ func StagedDiff(ctx context.Context, dir string, stderr io.Writer) (string, erro
 	return Diff(ctx, dir, true, nil, stderr)
 }
 
+// DiffStat returns a compact --stat overview of staged or working-tree changes.
+func DiffStat(ctx context.Context, dir string, staged bool, paths []string, stderr io.Writer) (string, error) {
+	args := []string{"--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	if len(paths) > 0 {
+		args = append(args, "--")
+		args = append(args, paths...)
+	}
+	var out bytes.Buffer
+	if err := Run(ctx, dir, nil, &out, stderr, args...); err != nil {
+		return "", err
+	}
+	return strings.ToValidUTF8(out.String(), "?"), nil
+}
+
 // Diff returns a budget-capped diff of either staged or working-tree changes.
 func Diff(ctx context.Context, dir string, staged bool, paths []string, stderr io.Writer) (string, error) {
 	runDiff := func(out io.Writer, extra ...string) error {
@@ -87,9 +104,12 @@ func Diff(ctx context.Context, dir string, staged bool, paths []string, stderr i
 
 	var result strings.Builder
 	fmt.Fprintf(&result, "%d changed files. Overview and selected patch excerpts (details may be omitted):\n%s\n", len(files), overview.excerpt())
+
+	const footerReserve = 110
+	shown := 0
 	for _, file := range SampleOrder(files) {
 		const marker = "\n[excerpt truncated]\n"
-		limit := min(3072, DiffBudget-result.Len()-len(marker)-1)
+		limit := min(3072, DiffBudget-footerReserve-result.Len()-len(marker)-1)
 		if limit < 256 {
 			break
 		}
@@ -107,7 +127,10 @@ func Diff(ctx context.Context, dir string, staged bool, paths []string, stderr i
 		if patch.clipped {
 			result.WriteString(marker)
 		}
+		shown++
 	}
+	fmt.Fprintf(&result, "\n... [truncated: %d/%d files shown within %dKB budget; run 'ship diff --stat' or pass specific paths]\n",
+		shown, len(files), DiffBudget/1024)
 	return result.String(), nil
 }
 

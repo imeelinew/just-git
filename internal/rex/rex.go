@@ -11,22 +11,26 @@ import (
 	"strings"
 )
 
-const BlockLabel = "ship"
+const (
+	BlockLabel     = "ship"
+	PaceBlockLabel = "pace"
+)
 
 type OpenOptions struct {
-	Direction string // right, left, above, below
-	Ratio     int    // 15..80, default 30
+	Direction string // right, left, above, below; empty = auto (stack below pace if open, else right)
+	Ratio     int    // 15..80; 0 = default (45 when stacking below pace, else 30)
 	Focus     bool   // default false so the agent pane stays focused
 	Binary    string // path to ship binary; defaults to os.Executable()
 }
 
 type OpenResult struct {
-	Opened      bool   `json:"opened"`
-	AlreadyOpen bool   `json:"already_open"`
-	BlockID     string `json:"block_id,omitempty"`
-	WindowID    string `json:"window_id,omitempty"`
-	NotInRex    bool   `json:"not_in_rex,omitempty"`
-	Message     string `json:"message"`
+	Opened       bool   `json:"opened"`
+	AlreadyOpen  bool   `json:"already_open"`
+	StackedPace  bool   `json:"stacked_pace,omitempty"`
+	BlockID      string `json:"block_id,omitempty"`
+	WindowID     string `json:"window_id,omitempty"`
+	NotInRex     bool   `json:"not_in_rex,omitempty"`
+	Message      string `json:"message"`
 }
 
 type whoamiResp struct {
@@ -69,21 +73,10 @@ func runRex(args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// OpenPane idempotently opens `ship` in a Rex split pane beside the current block.
+// OpenPane idempotently opens `ship` in a Rex split pane.
+// When Direction is omitted and a `pace` pane already exists in the current window,
+// `ship` automatically stacks below `pace` to form a unified dual-pane Agent HUD.
 func OpenPane(opts OpenOptions) (*OpenResult, error) {
-	if opts.Direction == "" {
-		opts.Direction = "right"
-	}
-	if opts.Ratio <= 0 {
-		opts.Ratio = 30
-	}
-	if opts.Ratio < 15 {
-		opts.Ratio = 15
-	}
-	if opts.Ratio > 80 {
-		opts.Ratio = 80
-	}
-
 	if _, err := exec.LookPath("rex"); err != nil {
 		return &OpenResult{
 			NotInRex: true,
@@ -119,7 +112,8 @@ func OpenPane(opts OpenOptions) (*OpenResult, error) {
 		}, nil
 	}
 
-	// Deduplicate: check if a ship pane already exists in the current window.
+	// Inspect current window blocks for deduplication and optional pace HUD stacking.
+	var paceBlockID string
 	if who.WindowID != "" {
 		listArgs := []string{"block", "ls", "--json"}
 		if who.SessionID != "" {
@@ -129,7 +123,10 @@ func OpenPane(opts OpenOptions) (*OpenResult, error) {
 			var list blockListResp
 			if err := json.Unmarshal(listRaw, &list); err == nil {
 				for _, blk := range list.Blocks {
-					if blk.WindowID == who.WindowID && blk.Label == BlockLabel {
+					if blk.WindowID != who.WindowID {
+						continue
+					}
+					if blk.Label == BlockLabel {
 						return &OpenResult{
 							Opened:      false,
 							AlreadyOpen: true,
@@ -138,9 +135,38 @@ func OpenPane(opts OpenOptions) (*OpenResult, error) {
 							Message:     "ship pane is already open in this Rex window",
 						}, nil
 					}
+					if blk.Label == PaceBlockLabel && paceBlockID == "" {
+						paceBlockID = blk.BlockID
+					}
 				}
 			}
 		}
+	}
+
+	direction := strings.TrimSpace(opts.Direction)
+	ratio := opts.Ratio
+	stackedPace := false
+
+	if direction == "" && paceBlockID != "" {
+		anchorBlock = paceBlockID
+		direction = "below"
+		stackedPace = true
+		if ratio <= 0 {
+			ratio = 45
+		}
+	} else {
+		if direction == "" {
+			direction = "right"
+		}
+		if ratio <= 0 {
+			ratio = 30
+		}
+	}
+	if ratio < 15 {
+		ratio = 15
+	}
+	if ratio > 80 {
+		ratio = 80
 	}
 
 	shipBin := opts.Binary
@@ -155,8 +181,8 @@ func OpenPane(opts OpenOptions) (*OpenResult, error) {
 	splitArgs := []string{
 		"split",
 		"-b", anchorBlock,
-		"--split=" + opts.Direction,
-		"--ratio=" + strconv.Itoa(opts.Ratio),
+		"--split=" + direction,
+		"--ratio=" + strconv.Itoa(ratio),
 		"--label=" + BlockLabel,
 		"--focus=" + strconv.FormatBool(opts.Focus),
 		"--shell=none",
@@ -175,10 +201,16 @@ func OpenPane(opts OpenOptions) (*OpenResult, error) {
 	var res splitResp
 	_ = json.Unmarshal(out, &res)
 
+	msg := fmt.Sprintf("opened ship HUD pane (%s, %d%%)", direction, ratio)
+	if stackedPace {
+		msg = fmt.Sprintf("opened ship HUD stacked below pace (%d%%)", ratio)
+	}
+
 	return &OpenResult{
-		Opened:   true,
-		BlockID:  res.BlockID,
-		WindowID: res.WindowID,
-		Message:  fmt.Sprintf("opened ship HUD pane (%s, %d%%)", opts.Direction, opts.Ratio),
+		Opened:      true,
+		StackedPace: stackedPace,
+		BlockID:     res.BlockID,
+		WindowID:    res.WindowID,
+		Message:     msg,
 	}, nil
 }

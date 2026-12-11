@@ -20,21 +20,21 @@ import (
 	"github.com/imeelinew/ship/internal/tui"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const usage = `ship — Agent-native Git commit & push HUD
 
 Usage:
-  ship                                            Open live interactive TUI
-  ship open [--split right|below] [--ratio 30]    Open TUI in a Rex side pane (idempotent)
-  ship status [--limit 8] [--json]                Branch, dirty files, and recent commits
-  ship diff [--staged] [paths...]                 Budget-capped diff preview
-  ship commit [-m "msg"] [--staged] [--lang=...] [-v] [paths...]
-  ship push [-m "msg"] [-u] [--staged] [--lang=...] [-v] [paths...]
-  ship lang [auto|简体中文|English|...]            Show or set repo manual commit language
-  ship mcp                                        Start stdio MCP server
-  ship install-skill [dir]                        Install global agent SKILL.md
-  ship version                                    Print version
+  ship                                                     Open live interactive TUI
+  ship open [--split right|below] [--ratio 30]             Open TUI in Rex (auto-stacks below pace)
+  ship status [--limit 8] [--json]                         Branch, dirty files, and recent commits
+  ship diff [--stat] [--staged] [paths...]                 Budget-capped diff or --stat overview
+  ship commit [-m "msg"] [-b "body"] [--amend] [--staged] [--allow-secrets] [--lang=...] [-v] [paths...]
+  ship push [-m "msg"] [-b "body"] [-u] [--amend] [--staged] [--allow-secrets] [--lang=...] [-v] [paths...]
+  ship lang [auto|简体中文|English|...]                     Show or set repo manual commit language
+  ship mcp                                                 Start stdio MCP server
+  ship install-skill [dir]                                 Install global agent SKILL.md
+  ship version                                             Print version
 
 Config: ~/.ship/config.json   State: ~/.ship/state.json
 Env:    SHIP_HOME, SHIP_BASE_URL, SHIP_API_KEY, SHIP_MODEL, SHIP_COMMIT_LANGUAGE
@@ -98,7 +98,7 @@ func Run(ctx context.Context, dir string, args []string, stdin io.Reader, stdout
 }
 
 func cmdOpen(args []string, stdout io.Writer) error {
-	opts := rex.OpenOptions{Direction: "right", Ratio: 30}
+	opts := rex.OpenOptions{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -181,17 +181,20 @@ func cmdStatus(ctx context.Context, dir string, args []string, stdout io.Writer)
 
 func cmdDiff(ctx context.Context, dir string, args []string, stdout, stderr io.Writer) error {
 	staged := false
+	statOnly := false
 	var paths []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case arg == "--staged" || arg == "--cached":
 			staged = true
+		case arg == "--stat":
+			statOnly = true
 		case arg == "--":
 			paths = append(paths, args[i+1:]...)
 			i = len(args)
 		case arg == "-h" || arg == "--help":
-			fmt.Fprintln(stdout, "Usage: ship diff [--staged] [paths...]")
+			fmt.Fprintln(stdout, "Usage: ship diff [--stat] [--staged] [paths...]")
 			return nil
 		case strings.HasPrefix(arg, "-"):
 			return fmt.Errorf("unknown flag %q", arg)
@@ -204,7 +207,12 @@ func cmdDiff(ctx context.Context, dir string, args []string, stdout, stderr io.W
 		return err
 	}
 	var errBuf bytes.Buffer
-	diff, err := gitx.Diff(ctx, root, staged, paths, &errBuf)
+	var diff string
+	if statOnly {
+		diff, err = gitx.DiffStat(ctx, root, staged, paths, &errBuf)
+	} else {
+		diff, err = gitx.Diff(ctx, root, staged, paths, &errBuf)
+	}
 	if err != nil {
 		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
 			fmt.Fprintln(stderr, msg)
@@ -222,13 +230,16 @@ func cmdDiff(ctx context.Context, dir string, args []string, stdout, stderr io.W
 
 func cmdCommitOrPush(ctx context.Context, dir, action string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var (
-		messages    []string
-		paths       []string
-		stagedOnly  bool
-		setUpstream bool
-		verbose     bool
-		lang        string
-		actor       string
+		messages     []string
+		body         string
+		paths        []string
+		stagedOnly   bool
+		amend        bool
+		allowSecrets bool
+		setUpstream  bool
+		verbose      bool
+		lang         string
+		actor        string
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -240,6 +251,17 @@ func cmdCommitOrPush(ctx context.Context, dir, action string, args []string, std
 			messages = append(messages, strings.TrimPrefix(arg, "-m="))
 		case strings.HasPrefix(arg, "--message="):
 			messages = append(messages, strings.TrimPrefix(arg, "--message="))
+		case (arg == "-b" || arg == "--body") && i+1 < len(args):
+			i++
+			body = args[i]
+		case strings.HasPrefix(arg, "-b="):
+			body = strings.TrimPrefix(arg, "-b=")
+		case strings.HasPrefix(arg, "--body="):
+			body = strings.TrimPrefix(arg, "--body=")
+		case arg == "--amend":
+			amend = true
+		case arg == "--allow-secrets" || arg == "--force":
+			allowSecrets = true
 		case arg == "--staged" || arg == "--cached":
 			stagedOnly = true
 		case arg == "-u" || arg == "--set-upstream":
@@ -259,7 +281,7 @@ func cmdCommitOrPush(ctx context.Context, dir, action string, args []string, std
 			paths = append(paths, args[i+1:]...)
 			i = len(args)
 		case arg == "-h" || arg == "--help":
-			fmt.Fprintf(stdout, "Usage: ship %s [-m \"message\"] [-u] [--staged] [--lang=...] [-v] [paths...]\n", action)
+			fmt.Fprintf(stdout, "Usage: ship %s [-m \"subject\"] [-b \"body\"] [--amend] [-u] [--staged] [--allow-secrets] [--lang=...] [-v] [paths...]\n", action)
 			return nil
 		case strings.HasPrefix(arg, "-"):
 			return fmt.Errorf("unknown flag %q", arg)
@@ -268,10 +290,14 @@ func cmdCommitOrPush(ctx context.Context, dir, action string, args []string, std
 		}
 	}
 
+	if strings.TrimSpace(body) != "" {
+		messages = append(messages, strings.TrimSpace(body))
+	}
+
 	if actor == "" {
 		if envActor := strings.TrimSpace(os.Getenv("SHIP_ACTOR")); envActor == state.ActorAgent || envActor == state.ActorManual {
 			actor = envActor
-		} else if len(messages) > 0 {
+		} else if len(messages) > 0 || amend {
 			actor = state.ActorAgent
 		} else {
 			actor = state.ActorManual
@@ -285,15 +311,17 @@ func cmdCommitOrPush(ctx context.Context, dir, action string, args []string, std
 
 	fullMsg := strings.Join(messages, "\n\n")
 	out, err := ops.Run(ctx, st, ops.Options{
-		Dir:         dir,
-		Action:      action,
-		Actor:       actor,
-		Message:     fullMsg,
-		Paths:       paths,
-		StagedOnly:  stagedOnly,
-		SetUpstream: setUpstream,
-		Language:    lang,
-		Stdin:       stdin,
+		Dir:          dir,
+		Action:       action,
+		Actor:        actor,
+		Message:      fullMsg,
+		Paths:        paths,
+		StagedOnly:   stagedOnly,
+		Amend:        amend,
+		AllowSecrets: allowSecrets,
+		SetUpstream:  setUpstream,
+		Language:     lang,
+		Stdin:        stdin,
 	})
 	if err != nil {
 		if strings.TrimSpace(out.Output) != "" {
