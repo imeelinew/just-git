@@ -192,17 +192,11 @@ func (s *Store) Update(fn func(st *State) error) (*State, error) {
 	return out, err
 }
 
+// Load reads state.json atomically without touching state.lock.
+// Writers use exclusive flock + temp-file rename, so POSIX readers always see a complete snapshot
+// and never emit filesystem events in the state directory.
 func (s *Store) Load() (*State, error) {
-	var out *State
-	err := s.withLock(false, func() error {
-		st, err := s.loadUnlocked()
-		if err != nil {
-			return err
-		}
-		out = st
-		return nil
-	})
-	return out, err
+	return s.loadUnlocked()
 }
 
 func ensureRepo(st *State, repoRoot string) *RepoState {

@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	statusInterval   = 1200 * time.Millisecond
+	statusInterval   = 1500 * time.Millisecond
+	fsDebounce       = 80 * time.Millisecond
 	spinnerInterval  = 80 * time.Millisecond
 	mouseScrollLines = 2
 	toolbarRow       = 2
@@ -189,12 +190,14 @@ type Model struct {
 	gitDir        string
 	width, height int
 
-	status       *gitx.StatusSnapshot
-	statusErr    string
-	head         gitx.CommitInfo
-	statusSeq    int
-	minStatusSeq int
-	offset       int
+	status         *gitx.StatusSnapshot
+	statusErr      string
+	head           gitx.CommitInfo
+	statusSeq      int
+	minStatusSeq   int
+	statusInFlight bool
+	statusPending  bool
+	offset         int
 
 	languages []string
 	language  string
@@ -264,13 +267,33 @@ func Run(ctx context.Context, st *state.Store, dir string, stdout io.Writer) err
 	return err
 }
 
+func shouldNotifyFSEvent(ev fsnotify.Event, statePath, gitDir string) bool {
+	const relevantOps = fsnotify.Write | fsnotify.Create | fsnotify.Rename
+	if ev.Op&relevantOps == 0 {
+		return false
+	}
+	cleaned := filepath.Clean(ev.Name)
+	if statePath != "" && cleaned == filepath.Clean(statePath) {
+		return true
+	}
+	if gitDir != "" && filepath.Clean(filepath.Dir(cleaned)) == filepath.Clean(gitDir) {
+		switch filepath.Base(cleaned) {
+		case "HEAD", "index", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "packed-refs":
+			return true
+		}
+	}
+	return false
+}
+
 func startWatcher(ctx context.Context, st *state.Store, gitDir string) (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, func() {}
 	}
+	var statePath string
 	if st != nil {
+		statePath = st.Path()
 		_ = watcher.Add(st.Dir())
 	}
 	if gitDir != "" {
@@ -279,14 +302,40 @@ func startWatcher(ctx context.Context, st *state.Store, gitDir string) (<-chan s
 
 	go func() {
 		defer watcher.Close()
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case _, ok := <-watcher.Events:
+			case ev, ok := <-watcher.Events:
 				if !ok {
 					return
 				}
+				if !shouldNotifyFSEvent(ev, statePath, gitDir) {
+					continue
+				}
+				if timer == nil {
+					timer = time.NewTimer(fsDebounce)
+					timerC = timer.C
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(fsDebounce)
+				}
+			case <-timerC:
+				timerC = nil
+				timer = nil
 				select {
 				case ch <- struct{}{}:
 				default:
@@ -332,10 +381,20 @@ func tickSpinner() tea.Cmd {
 	return tea.Tick(spinnerInterval, func(time.Time) tea.Msg { return spinnerTickMsg{} })
 }
 
+func (m *Model) requestStatusRefresh() tea.Cmd {
+	if m.statusInFlight {
+		m.statusPending = true
+		return nil
+	}
+	m.statusInFlight = true
+	m.statusPending = false
+	m.statusSeq++
+	return m.readStatusCmd(m.statusSeq)
+}
+
 func (m *Model) Init() tea.Cmd {
-	m.statusSeq = 1
 	cmds := []tea.Cmd{
-		m.readStatusCmd(m.statusSeq),
+		m.requestStatusRefresh(),
 		m.readStateCmd(),
 		waitFS(m.fsCh),
 	}
@@ -424,18 +483,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scrollBy(0)
 
 	case statusMsg:
-		if msg.seq < m.minStatusSeq {
-			return m, nil
+		m.statusInFlight = false
+		if msg.seq >= m.minStatusSeq {
+			if msg.err != "" {
+				m.statusErr = msg.err
+			} else {
+				snap := msg.snap
+				m.status = &snap
+				m.statusErr = ""
+				m.head = msg.head
+			}
+			m.scrollBy(0)
 		}
-		if msg.err != "" {
-			m.statusErr = msg.err
-		} else {
-			snap := msg.snap
-			m.status = &snap
-			m.statusErr = ""
-			m.head = msg.head
+		if m.statusPending {
+			return m, m.requestStatusRefresh()
 		}
-		m.scrollBy(0)
 		if msg.seq == m.statusSeq {
 			seq := msg.seq
 			return m, tea.Tick(statusInterval, func(time.Time) tea.Msg { return refreshTickMsg{seq: seq} })
@@ -443,13 +505,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case refreshTickMsg:
 		if msg.seq == m.statusSeq {
-			m.statusSeq++
-			return m, tea.Batch(m.readStatusCmd(m.statusSeq), m.readStateCmd())
+			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
 		}
 
 	case fsEventMsg:
-		m.statusSeq++
-		return m, tea.Batch(m.readStatusCmd(m.statusSeq), m.readStateCmd(), waitFS(m.fsCh))
+		return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd(), waitFS(m.fsCh))
 
 	case stateMsg:
 		m.repoState = msg.repo
@@ -481,10 +541,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.actionCh = nil
 			m.repoState.InProgress = nil
 			m.repoState.History = append([]state.ActionEvent{msg.event}, m.repoState.History...)
-			m.statusSeq++
-			m.minStatusSeq = m.statusSeq
+			m.minStatusSeq = m.statusSeq + 1
 			m.scrollBy(0)
-			return m, tea.Batch(m.readStatusCmd(m.statusSeq), m.readStateCmd())
+			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
 		}
 
 	case tea.KeyMsg:
@@ -498,8 +557,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "l":
 			m.cycleLanguage()
 		case "r":
-			m.statusSeq++
-			return m, tea.Batch(m.readStatusCmd(m.statusSeq), m.readStateCmd())
+			return m, tea.Batch(m.requestStatusRefresh(), m.readStateCmd())
 		case "up", "k":
 			m.scrollBy(-1)
 		case "down", "j":

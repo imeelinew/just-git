@@ -3,6 +3,8 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +135,61 @@ func TestLiveAgentActivitySyncRendering(t *testing.T) {
 	viewDone := ansi.Strip(m.View())
 	if !strings.Contains(viewDone, "✓ Pushed") || !strings.Contains(viewDone, "AGENT") || !strings.Contains(viewDone, "feat: agent-native ship") {
 		t.Fatalf("expected completed agent event in view:\n%s", viewDone)
+	}
+}
+
+func TestWatcherIgnoresLockFilesAndNotifiesStateWrite(t *testing.T) {
+	shipHome := t.TempDir()
+	st, err := state.Open(shipHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitDir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, closeWatch := startWatcher(ctx, st, gitDir)
+	defer closeWatch()
+
+	// Touching state.lock, temp files, or .git/index.lock + calling st.Load() must NOT trigger notifications.
+	if err := os.WriteFile(filepath.Join(shipHome, "state.lock"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "index.lock"), []byte("lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := st.Load(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	select {
+	case <-ch:
+		t.Fatalf("expected lock/read operations not to trigger fsnotify event")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Real state.json update must trigger a debounced notification.
+	if err := st.SetLanguage("/tmp/repo", llm.LangZH); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected state.json update to trigger fsnotify event")
+	}
+
+	// Single-flight status refresh must coalesce concurrent requests.
+	m := NewModel(ctx, st, t.TempDir())
+	if cmd := m.requestStatusRefresh(); cmd == nil {
+		t.Fatalf("expected first status refresh command")
+	}
+	if cmd := m.requestStatusRefresh(); cmd != nil {
+		t.Fatalf("expected concurrent refresh to be coalesced while in-flight")
+	}
+	if !m.statusPending {
+		t.Fatalf("expected statusPending=true when coalesced")
 	}
 }
